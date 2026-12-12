@@ -1,0 +1,27 @@
+{
+  "name": "Dr. Bean (Python + uv)",
+  "dockerComposeFile": "../compose.yaml",
+  "service": "mujoco-sim",
+  "workspaceFolder": "/app",
+  "overrideCommand": true,
+  "forwardPorts": [8080],
+  "portsAttributes": {
+    "8080": {
+      "label": "MuJoCo WebViewer",
+      "onAutoForward": "notify"
+    }
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "ms-python.python",
+        "ms-python.vscode-pylance",
+        "charliermarsh.ruff"
+      ],
+      "settings": {
+        "python.defaultInterpreterPath": "/app/.venv/bin/python",
+        "python.terminal.activateEnvironment": true
+      }
+    }
+  }
+}
