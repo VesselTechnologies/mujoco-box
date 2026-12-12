@@ -12,34 +12,34 @@
 venv/
 env/
 
-# Python bytecode, caches & build artifacts
-__pycache__/
-*.py[cod]
-*$py.class
-*.egg-info/
-.eggs/
-dist/
-build/
-.pytest_cache/
-.ruff_cache/
-.mypy_cache/
-.coverage
-htmlcov/
+# # Python bytecode, caches & build artifacts
+# __pycache__/
+# *.py[cod]
+# *$py.class
+# *.egg-info/
+# .eggs/
+# dist/
+# build/
+# .pytest_cache/
+# .ruff_cache/
+# .mypy_cache/
+# .coverage
+# htmlcov/
 
-# Generated MuJoCo runtime files & media exports
-scene.xml
-*.mp4
-*.gif
-*.png
-*.jpg
+# # Generated MuJoCo runtime files & media exports
+# scene.xml
+# *.mp4
+# *.gif
+# *.png
+# *.jpg
 
-# Container & documentation files (not needed inside the image build)
-Dockerfile
-compose.yaml
-docker-compose*.yml
-.dockerignore
-README.md
-*.zip
+# # Container & documentation files (not needed inside the image build)
+# Dockerfile
+# compose.yaml
+# docker-compose*.yml
+# .dockerignore
+# README.md
+# *.zip
 
 # macOS & OS clutter
 .DS_Store

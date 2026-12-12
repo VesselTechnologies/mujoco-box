@@ -4,19 +4,18 @@ services:
       context: .
       dockerfile: Dockerfile
     container_name: mujoco-web-sim
+    init: true
     ports:
       - "8080:8080"
     volumes:
-      # ':z' ensures SELinux compatibility on rootless Podman; Docker ignores/handles it cleanly
-      - .:/app:z
-      # Protect the container's .venv from being overwritten by the host mount
+      - .:/app
       - /app/.venv
     environment:
       - MUJOCO_GL=osmesa
       - PYTHONUNBUFFERED=1
     networks:
       - sim_net
-    command: ["uv", "run", "main.py"]
+    command: ["sleep", "infinity"]
 
 networks:
   sim_net:

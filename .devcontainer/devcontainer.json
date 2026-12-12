@@ -3,7 +3,8 @@
   "dockerComposeFile": "../compose.yaml",
   "service": "mujoco-sim",
   "workspaceFolder": "/app",
-  "overrideCommand": true,
+  "remoteUser": "appuser",
+  "overrideCommand": false,
   "forwardPorts": [8080],
   "portsAttributes": {
     "8080": {
