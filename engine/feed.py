@@ -34,6 +34,7 @@ class AgentFeed:
         "FINAL": "\033[1;32m",
         "WARN": "\033[1;33m",
         "ERROR": "\033[1;31m",
+        "USAGE": "\033[90m",
     }
     RESET = "\033[0m"
 

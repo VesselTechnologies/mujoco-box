@@ -11,6 +11,7 @@ from engine.config import PlaygroundConfig
 from engine.feed import AgentFeed
 from engine.sim import SimEngine
 from engine.tool_registry import ToolRegistry
+from engine.usage import UsageMeter
 
 SYSTEM_PROMPT = """\
 You are a live MuJoCo physics & robotics simulation engineer. A human is watching
@@ -102,7 +103,9 @@ class SimAgent:
         tools: ToolRegistry,
         feed: AgentFeed,
         config: PlaygroundConfig,
+        usage: UsageMeter | None = None,
     ):
+        self.usage = usage
         self.sim = sim
         self.tools = tools
         self.feed = feed
@@ -117,6 +120,19 @@ class SimAgent:
         return self._histories[project_name]
 
     def _call_llm(self, messages: list[dict[str, Any]]) -> Any:
+        response = self._call_llm_raw(messages)
+        if self.usage is not None:
+            if self.usage.project_name != self.sim.workspace.project_name:
+                self.usage.switch_project(self.sim.workspace.project_name)
+            call = self.usage.record(response)
+            self.feed.log(
+                "USAGE",
+                f"+{call['total']} tokens (prompt {call['prompt']}, completion {call['completion']}); "
+                f"project total {self.usage.totals['total_tokens']:,}",
+            )
+        return response
+
+    def _call_llm_raw(self, messages: list[dict[str, Any]]) -> Any:
         try:
             return self.client.chat.completions.create(
                 model=self.config.model_id,

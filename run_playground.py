@@ -10,6 +10,7 @@ from engine.config import PlaygroundConfig
 from engine.feed import AgentFeed
 from engine.sim import SimEngine
 from engine.tools import build_tools
+from engine.usage import UsageMeter
 from engine.workspace import ProjectWorkspace
 
 HELP_TEXT = """\
@@ -25,18 +26,25 @@ Slash commands:
   /ctrl stop         Pause the active live Python controller
   /reset [noise]     Noisy-reset the sim (default noise=0.08; use `/reset 0` for exact)
   /poke [mag]        Kick movable joints with a random velocity impulse (default 1.0)
+  /usage             Show this project's cumulative token use (hackathon tokens_used)
   /help              Show this help
   quit               Exit the playground
 """
 
 
-def _handle_slash(cmd: str, sim: SimEngine) -> bool:
+def _handle_slash(cmd: str, sim: SimEngine, usage: UsageMeter | None = None) -> bool:
     parts = cmd.split(maxsplit=1)
     head = parts[0].lower()
     arg = parts[1].strip() if len(parts) > 1 else ""
 
     if head == "/help":
         print(HELP_TEXT, flush=True)
+        return True
+    if head == "/usage":
+        if usage is not None:
+            if usage.project_name != sim.workspace.project_name:
+                usage.switch_project(sim.workspace.project_name)
+            print(usage.summary(), flush=True)
         return True
     if head == "/projects":
         print(
@@ -104,7 +112,7 @@ def _repl(agent: SimAgent, sim: SimEngine) -> None:
         if goal.lower() in {"quit", "exit"}:
             sim.stop()
             break
-        if goal.startswith("/") and _handle_slash(goal, sim):
+        if goal.startswith("/") and _handle_slash(goal, sim, agent.usage):
             continue
 
         agent.run_goal(goal)
@@ -132,7 +140,8 @@ def main() -> None:
     feed = AgentFeed(workspace.trace_path, project_name=workspace.project_name)
     sim = SimEngine(workspace=workspace, feed=feed)
     tools = build_tools(sim)
-    agent = SimAgent(sim=sim, tools=tools, feed=feed, config=config)
+    usage = UsageMeter(Path(__file__).parent / "usage", workspace.project_name, config.model_id)
+    agent = SimAgent(sim=sim, tools=tools, feed=feed, config=config, usage=usage)
 
     threading.Thread(target=_repl, args=(agent, sim), daemon=True).start()
     try:
