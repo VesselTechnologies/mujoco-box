@@ -7,13 +7,43 @@ from typing import Any, Callable
 from engine.sim_world import SimWorld
 
 
+def _format_state(state: dict[str, Any]) -> str:
+    """Compact multi-line summary so logs/HUD show every body, joint, and actuator."""
+    lines = [
+        f"t={state['sim_time_sec']}s paused={state['paused']} eq={state['equality_count']}"
+    ]
+    if state["bodies"]:
+        lines.append("Bodies:")
+        for b in state["bodies"]:
+            lines.append(
+                f"  - {b['name']}: pos={b['pos']} vel={b['lin_vel']} ang={b['ang_vel']}"
+            )
+    else:
+        lines.append("Bodies: (none)")
+
+    if state["joints"]:
+        lines.append("Joints:")
+        for j in state["joints"]:
+            lines.append(f"  - {j['name']} ({j['type']}): qpos={j['qpos']} qvel={j['qvel']}")
+
+    if state["actuators"]:
+        lines.append("Actuators:")
+        for a in state["actuators"]:
+            rng = f" range={a['ctrlrange']}" if a["ctrlrange"] is not None else ""
+            lines.append(f"  - {a['name']}: ctrl={a['ctrl']}{rng}")
+
+    if state["contacts"]:
+        lines.append(f"Contacts: {', '.join(state['contacts'])}")
+    return "\n".join(lines)
+
+
 def build_toolset(sim: SimWorld) -> tuple[dict[str, Callable[..., str]], list[dict[str, Any]]]:
     """Create workspace-jailed file tools + live MuJoCo control tools."""
 
     # --- Tool Implementations ---
     def get_sim_state() -> str:
         state = sim.submit(sim.op_get_state)
-        return json.dumps(state, indent=2)
+        return _format_state(state)
 
     def read_scene() -> str:
         return sim.scene_path.read_text(encoding="utf-8")
@@ -60,12 +90,23 @@ def build_toolset(sim: SimWorld) -> tuple[dict[str, Callable[..., str]], list[di
             )
         )
 
+    def set_actuator_ctrl(actuator_name: str, value: float) -> str:
+        return sim.submit(lambda: sim.op_set_actuator_ctrl(actuator_name, value))
+
     def set_body_pose(
         body_name: str,
         pos: list[float] | None = None,
         vel: list[float] | None = None,
+        ang_vel: list[float] | None = None,
     ) -> str:
-        return sim.submit(lambda: sim.op_set_body_pose(body_name=body_name, pos=pos, vel=vel))
+        return sim.submit(
+            lambda: sim.op_set_body_pose(
+                body_name=body_name,
+                pos=pos,
+                vel=vel,
+                ang_vel=ang_vel,
+            )
+        )
 
     def control_sim(action: str) -> str:
         return sim.submit(lambda: sim.op_control(action))
@@ -75,7 +116,7 @@ def build_toolset(sim: SimWorld) -> tuple[dict[str, Callable[..., str]], list[di
         sim.feed.set_status(f"OBSERVING LIVE PHYSICS ({clamped:.1f}s)...")
         time.sleep(clamped)
         state = sim.submit(sim.op_get_state)
-        return json.dumps(state, indent=2)
+        return _format_state(state)
 
     def list_workspace() -> str:
         files = sorted(
@@ -104,6 +145,7 @@ def build_toolset(sim: SimWorld) -> tuple[dict[str, Callable[..., str]], list[di
         "add_object": add_object,
         "remove_object": remove_object,
         "apply_force": apply_force,
+        "set_actuator_ctrl": set_actuator_ctrl,
         "set_body_pose": set_body_pose,
         "control_sim": control_sim,
         "wait_and_observe": wait_and_observe,
@@ -117,7 +159,7 @@ def build_toolset(sim: SimWorld) -> tuple[dict[str, Callable[..., str]], list[di
             "type": "function",
             "function": {
                 "name": "get_sim_state",
-                "description": "Read current simulation time, pause status, body positions/velocities, and active contacts.",
+                "description": "Read sim time, pause status, body poses/velocities/angular velocities, joint positions/velocities, actuator ctrl values, equality count, and contacts.",
                 "parameters": {"type": "object", "properties": {}},
             },
         },
@@ -133,7 +175,7 @@ def build_toolset(sim: SimWorld) -> tuple[dict[str, Callable[..., str]], list[di
             "type": "function",
             "function": {
                 "name": "write_scene",
-                "description": "Replace workspace/scene.xml with new MJCF XML and live-reload the viewer. Use this for joints, actuators, ramps, or full scene redesigns.",
+                "description": "Replace workspace/scene.xml with new MJCF XML and live-reload the viewer (runs a 10-step NaN stability check before swapping). Use for joints, actuators, equality constraints, ramps, or full redesigns.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -147,7 +189,7 @@ def build_toolset(sim: SimWorld) -> tuple[dict[str, Callable[..., str]], list[di
             "type": "function",
             "function": {
                 "name": "add_object",
-                "description": "Spawn a new body (box, sphere, capsule, cylinder, plane) into the live simulation while keeping existing bodies in place.",
+                "description": "Spawn a new body (box, sphere, capsule, cylinder, plane) into the live simulation while keeping existing bodies and sim time in place.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -182,7 +224,7 @@ def build_toolset(sim: SimWorld) -> tuple[dict[str, Callable[..., str]], list[di
             "type": "function",
             "function": {
                 "name": "remove_object",
-                "description": "Remove a named body from the live simulation.",
+                "description": "Remove a named body from the live simulation while preserving remaining bodies and sim time.",
                 "parameters": {
                     "type": "object",
                     "properties": {"name": {"type": "string"}},
@@ -194,7 +236,7 @@ def build_toolset(sim: SimWorld) -> tuple[dict[str, Callable[..., str]], list[di
             "type": "function",
             "function": {
                 "name": "apply_force",
-                "description": "Apply a world-frame force [fx, fy, fz] (and optional torque) to a dynamic body for duration_sec.",
+                "description": "Apply a temporary world-frame force [fx, fy, fz] (and optional torque) to a body for duration_sec.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -210,14 +252,30 @@ def build_toolset(sim: SimWorld) -> tuple[dict[str, Callable[..., str]], list[di
         {
             "type": "function",
             "function": {
+                "name": "set_actuator_ctrl",
+                "description": "Set a persistent control target (`data.ctrl`) on a named MJCF actuator (e.g. motor torque, velocity servo, or position servo). Persists across steps until changed or reset.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "actuator_name": {"type": "string"},
+                        "value": {"type": "number"},
+                    },
+                    "required": ["actuator_name", "value"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "set_body_pose",
-                "description": "Teleport or set linear velocity [vx, vy, vz] on a freejoint body.",
+                "description": "Teleport or set linear velocity [vx, vy, vz] and/or angular velocity [wx, wy, wz] on a freejoint body. Setting vel=[0,0,0] without ang_vel also stops spin.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "body_name": {"type": "string"},
                         "pos": {"type": "array", "items": {"type": "number"}},
                         "vel": {"type": "array", "items": {"type": "number"}},
+                        "ang_vel": {"type": "array", "items": {"type": "number"}},
                     },
                     "required": ["body_name"],
                 },
