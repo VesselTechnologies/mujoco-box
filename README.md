@@ -2,6 +2,8 @@
 
 A live, sandboxed simulation playground where local LLMs build, debug, and control MuJoCo physics environments in real time while you watch both the 3D scene and the agent's reasoning in a browser.
 
+[![MuJoCo Box Demo](https://img.youtube.com/vi/tvx1PjWNvjA/maxresdefault.jpg)](https://youtu.be/tvx1PjWNvjA)
+
 ## Key Features
 
 - **Live 3D Viewer & Agent HUD:** Runs MuJoCo Studio WebViewer (`http://localhost:8080`) with a dockable Dear ImGui panel streaming the agent's thoughts, tool calls, and controller state, plus one-click **Controller ON/OFF**, **Reload**, **Reset Sim**, and **Poke** controls.
