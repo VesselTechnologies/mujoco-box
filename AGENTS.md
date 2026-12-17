@@ -40,8 +40,9 @@ Dev Container on Windows.
 
 ## 2. Sign in and get the tasks
 
-1. Ask the person to run `uv run piart login` (username and the password they set on the site;
-   or `uv run piart login --api-key` with a key from the site's "API keys" page).
+1. Ask the person to create a personal API key on the site's "API keys" page (expiration: end of the
+   event) and run `uv run piart login` themselves: it asks for their email and the key, and stays
+   signed in until the key expires. (`uv run piart login --password` uses their site password instead.)
 2. `uv run piart whoami` shows the user and team. No team: they should ask an organizer.
 3. `uv run piart kit` downloads every task kit into `./starter-kit/`
    (one task: `uv run piart kit --task task-<id>`).

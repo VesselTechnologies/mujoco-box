@@ -8,7 +8,7 @@ From zero to a scored submission. Event site: https://d27t2uy3cz642x.cloudfront.
 2. Open your coding agent in the folder (Claude Code: `claude`; Codex: `codex`; Antigravity: open the folder).
 3. Say: **"Set this up for the hackathon."** It follows `AGENTS.md` / `CLAUDE.md`: installs uv and the
    PiArt CLI, downloads the tasks, and starts the live view. It will ask you to sign in yourself
-   (`uv run piart login`); it never handles your password.
+   (`uv run piart login`); it never handles your API key or password.
 4. Watch two tabs while it works:
    - http://localhost:8080: the robot running the latest `controller.py` (restarts on every save)
    - http://localhost:8090: your Pareto frontier, one point per scored attempt
@@ -29,7 +29,8 @@ needed); the container installs everything and forwards ports 8080 and 8090.
 Then:
 
 ```bash
-uv run piart login                         # username + the password you set on the site
+uv run piart login                         # your email + a personal API key from the site's "API keys" page
+                                           # (stays signed in until the key expires; --password to use your password)
 uv run piart whoami                        # your team
 uv run piart kit                           # all task kits -> ./starter-kit/
 uv run hackathon.py load starter-kit       # -> projects/<task-id>/ (TASK.md, controller.py)
