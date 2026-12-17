@@ -7,7 +7,7 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from mujoco.studio import messages, plugin
 from mujoco.studio.dear_imgui import dear_imgui as imgui
@@ -44,6 +44,8 @@ class AgentFeed:
         self._status = "IDLE (Waiting for a goal)"
         self._goal = "(none)"
         self._controller = "none"
+        self._controller_loaded = False
+        self._controller_active = False
         self._last_shot = ""
         self._trace_file = trace_file
         self._trace_file.parent.mkdir(parents=True, exist_ok=True)
@@ -56,6 +58,8 @@ class AgentFeed:
             self._entries.clear()
             self._goal = "(none)"
             self._controller = "none"
+            self._controller_loaded = False
+            self._controller_active = False
             self._last_shot = ""
             self._status = "IDLE (Waiting for a goal)"
 
@@ -63,9 +67,17 @@ class AgentFeed:
         with self._lock:
             self._status = status
 
-    def set_controller(self, status: str) -> None:
+    def set_controller(
+        self,
+        status: str,
+        *,
+        loaded: bool = False,
+        active: bool = False,
+    ) -> None:
         with self._lock:
             self._controller = status
+            self._controller_loaded = loaded
+            self._controller_active = active
 
     def set_last_shot(self, rel_path: str) -> None:
         with self._lock:
@@ -99,6 +111,8 @@ class AgentFeed:
                 "status": self._status,
                 "goal": self._goal,
                 "controller": self._controller,
+                "controller_loaded": self._controller_loaded,
+                "controller_active": self._controller_active,
                 "last_shot": self._last_shot,
                 "entries": list(self._entries),
             }
@@ -107,9 +121,24 @@ class AgentFeed:
 class AgentHudPlugin(plugin.ViewerPlugin):
     """Dockable Dear ImGui panel streamed directly inside MuJoCo WebViewer."""
 
-    def __init__(self, feed: AgentFeed):
+    def __init__(
+        self,
+        feed: AgentFeed,
+        on_toggle_controller: Callable[[], None] | None = None,
+        on_reload_controller: Callable[[], None] | None = None,
+    ):
         super().__init__()
         self._feed = feed
+        self._on_toggle_controller = on_toggle_controller
+        self._on_reload_controller = on_reload_controller
+
+    def _safe_invoke(self, cb: Callable[[], None] | None) -> None:
+        if cb is None:
+            return
+        try:
+            cb()
+        except Exception as exc:
+            self._feed.log("ERROR", f"HUD action failed: {exc}")
 
     @messages.handler
     def on_build_gui(self, _: messages.BuildGuiEvent) -> None:
@@ -118,6 +147,25 @@ class AgentHudPlugin(plugin.ViewerPlugin):
             imgui.TextUnformatted(f"Project: {snap['project']}")
             imgui.TextUnformatted(f"Status: {snap['status']}")
             imgui.TextUnformatted(f"Controller: {snap['controller']}")
+
+            if self._on_toggle_controller is not None:
+                if snap["controller_loaded"]:
+                    btn_label = (
+                        "Controller: ON  (Pause)###ToggleCtrlBtn"
+                        if snap["controller_active"]
+                        else "Controller: OFF (Resume)###ToggleCtrlBtn"
+                    )
+                else:
+                    btn_label = "Load controller.py###ToggleCtrlBtn"
+
+                if imgui.Button(btn_label):
+                    self._safe_invoke(self._on_toggle_controller)
+
+                if snap["controller_loaded"] and self._on_reload_controller is not None:
+                    imgui.SameLine()
+                    if imgui.Button("Reload###ReloadCtrlBtn"):
+                        self._safe_invoke(self._on_reload_controller)
+
             if snap["last_shot"]:
                 imgui.TextUnformatted(f"Last Shot: {snap['last_shot']}")
             if self.viewer.data is not None:

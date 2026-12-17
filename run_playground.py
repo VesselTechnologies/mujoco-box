@@ -16,7 +16,9 @@ Slash commands:
   /projects          List isolated projects
   /project <name>    Switch to or create project <name>
   /shot              Capture a PNG frame right now into projects/<active>/renders/
-  /ctrl stop         Stop the active live Python controller
+  /ctrl toggle       Toggle the live Python controller ON/OFF
+  /ctrl reload       Hot-reload the live Python controller from disk
+  /ctrl stop         Pause the active live Python controller
   /reset             Reset the current simulation
   /help              Show this help
   quit               Exit the playground
@@ -47,8 +49,19 @@ def _handle_slash(cmd: str, sim: SimEngine) -> bool:
         except Exception as exc:
             print(f"Screenshot failed: {exc}", flush=True)
         return True
-    if head == "/ctrl" and arg.lower() == "stop":
-        print(sim.stop_controller(), flush=True)
+    if head == "/ctrl":
+        sub = arg.lower()
+        try:
+            if sub == "stop":
+                print(sim.stop_controller(), flush=True)
+            elif sub == "toggle":
+                print(sim.toggle_controller(), flush=True)
+            elif sub == "reload":
+                print(sim.reload_controller(), flush=True)
+            else:
+                print("Usage: /ctrl <toggle|reload|stop>", flush=True)
+        except Exception as exc:
+            print(f"Controller command failed: {exc}", flush=True)
         return True
     if head == "/reset":
         print(sim.control("reset"), flush=True)

@@ -180,9 +180,9 @@ class SimEngine:
         self._batch_dirty = False
         self._batch_events: list[str] = []
 
-        self._cmd_queue: queue.Queue[tuple[Callable[[], Any], concurrent.futures.Future[Any]]] = (
-            queue.Queue()
-        )
+        self._cmd_queue: queue.Queue[
+            tuple[Callable[[], Any], concurrent.futures.Future[Any] | None]
+        ] = queue.Queue()
         self._sim_thread_id: int | None = None
         self._stop_event = threading.Event()
         self.viewer_ready = threading.Event()
@@ -190,12 +190,20 @@ class SimEngine:
     def stop(self) -> None:
         self._stop_event.set()
 
+    def post(self, fn: Callable[[], Any]) -> None:
+        """Enqueue a non-blocking action onto the physics thread (safe to call from ImGui HUD)."""
+        self._cmd_queue.put((fn, None))
+
     # --- Internal swap/commit helpers (called on sim thread) ---
     def _detach_controller(self, reason: str = "") -> None:
         if self._controller is not None:
             self._controller.active = False
             self._controller = None
-        self.feed.set_controller(f"stopped ({reason})" if reason else "none")
+        self.feed.set_controller(
+            f"stopped ({reason})" if reason else "none",
+            loaded=False,
+            active=False,
+        )
 
     def _swap_model(self, new_model: mujoco.MjModel, preserve_state: bool = False) -> None:
         new_data = mujoco.MjData(new_model)
@@ -472,8 +480,16 @@ class SimEngine:
             self._active_forces.clear()
             self._ctrl_targets.clear()
             if self._controller is not None:
+                was_active = self._controller.active
                 try:
                     self._controller.attach(self.model, self.data)
+                    self._controller.active = was_active
+                    status_prefix = "RUNNING" if was_active else "PAUSED"
+                    self.feed.set_controller(
+                        f"{status_prefix} ({self._controller.label})",
+                        loaded=True,
+                        active=was_active,
+                    )
                 except Exception as exc:
                     self._last_controller_error = f"{type(exc).__name__}: {exc}"
                     self._detach_controller("init failed on reset")
@@ -503,18 +519,56 @@ class SimEngine:
         self._last_controller_error = None
         self._ctrl_targets.clear()
         self.paused = False
-        self.feed.set_controller(f"RUNNING ({ctrl.label})")
+        self.feed.set_controller(f"RUNNING ({ctrl.label})", loaded=True, active=True)
         self.feed.log("CTRL", f"Attached live controller {ctrl.label} (10-step dry run passed)")
         return f"Controller '{ctrl.label}' passed 10-step dry run and is now running live."
 
     @on_sim_thread
     def stop_controller(self) -> str:
         if self._controller is None:
-            return "No controller is currently running."
+            return "No controller is currently loaded."
         label = self._controller.label
-        self._detach_controller("stopped")
-        self.feed.log("CTRL", f"Stopped controller '{label}'")
-        return f"Stopped controller '{label}'."
+        if not self._controller.active:
+            return f"Controller '{label}' is already paused."
+        self._controller.active = False
+        self.data.ctrl[:] = 0.0
+        self.feed.set_controller(f"PAUSED ({label})", loaded=True, active=False)
+        self.feed.log("CTRL", f"Paused controller '{label}'")
+        return f"Paused controller '{label}' (you can resume or reload it from the UI)."
+
+    @on_sim_thread
+    def toggle_controller(self) -> str:
+        """Toggle the loaded controller ON/OFF (or load controller.py if none is attached yet)."""
+        if self._controller is None:
+            return self.start_controller("controller.py")
+
+        if self._controller.active:
+            self._controller.active = False
+            self.data.ctrl[:] = 0.0
+            self.feed.set_controller(
+                f"PAUSED ({self._controller.label})", loaded=True, active=False
+            )
+            self.feed.log("CTRL", f"Paused controller '{self._controller.label}'")
+            return f"Paused controller '{self._controller.label}'."
+
+        self._controller.active = True
+        self.paused = False
+        self.feed.set_controller(
+            f"RUNNING ({self._controller.label})", loaded=True, active=True
+        )
+        self.feed.log("CTRL", f"Resumed controller '{self._controller.label}'")
+        return f"Resumed controller '{self._controller.label}'."
+
+    @on_sim_thread
+    def reload_controller(self) -> str:
+        """Hot-reload the current controller script from disk."""
+        if self._controller is None:
+            return self.start_controller("controller.py")
+        return self.start_controller(
+            path=self._controller.rel_path,
+            function_name=self._controller.function_name,
+            rate_hz=self._controller.rate_hz,
+        )
 
     @property
     def active_controller_path(self) -> Path | None:
@@ -572,11 +626,14 @@ class SimEngine:
             }
         )
 
-        ctrl_info = (
-            f"{self._controller.label} ({self._controller.step_count} steps)"
-            if self._controller and self._controller.active
-            else (f"stopped (last_error: {self._last_controller_error.splitlines()[-1]})" if self._last_controller_error else "none")
-        )
+        if self._controller and self._controller.active:
+            ctrl_info = f"RUNNING {self._controller.label} ({self._controller.step_count} steps)"
+        elif self._controller is not None:
+            ctrl_info = f"PAUSED {self._controller.label} ({self._controller.step_count} steps)"
+        elif self._last_controller_error:
+            ctrl_info = f"stopped (last_error: {self._last_controller_error.splitlines()[-1]})"
+        else:
+            ctrl_info = "none"
         return {
             "project": self.workspace.project_name,
             "sim_time_sec": round(float(self.data.time), 3),
@@ -653,9 +710,14 @@ class SimEngine:
             except queue.Empty:
                 break
             try:
-                fut.set_result(fn())
+                result = fn()
+                if fut is not None:
+                    fut.set_result(result)
             except Exception as exc:
-                fut.set_exception(exc)
+                if fut is not None:
+                    fut.set_exception(exc)
+                else:
+                    self.feed.log("ERROR", f"UI command failed: {exc}")
 
     def run_viewer_loop(self, http_port: int = 8080) -> None:
         self._sim_thread_id = threading.get_ident()
@@ -665,7 +727,11 @@ class SimEngine:
             private=False,
             open_browser=False,
         )
-        hud = AgentHudPlugin(self.feed)
+        hud = AgentHudPlugin(
+            self.feed,
+            on_toggle_controller=lambda: self.post(self.toggle_controller),
+            on_reload_controller=lambda: self.post(self.reload_controller),
+        )
         print(f"\nMuJoCo WebViewer live at http://localhost:{http_port}\n", flush=True)
 
         with launch_web.launch(config, plugins=[studio_app.App(), hud]) as handle:
