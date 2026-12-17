@@ -49,6 +49,6 @@ else
 fi
 EOF
 
-EXPOSE 8080
+EXPOSE 8080 8090
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 CMD ["sleep", "infinity"]

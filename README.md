@@ -1,5 +1,7 @@
 # MuJoCo Box
 
+> **Physical AI Hackathon:** start with [HACKATHON.md](HACKATHON.md), or open your coding agent here and say "set this up for the hackathon" (it follows [AGENTS.md](AGENTS.md)).
+
 A live, sandboxed simulation playground where local LLMs build, debug, and control MuJoCo physics environments in real time while you watch both the 3D scene and the agent's reasoning in a browser.
 
 [![MuJoCo Box Demo](https://img.youtube.com/vi/tvx1PjWNvjA/maxresdefault.jpg)](https://youtu.be/tvx1PjWNvjA)

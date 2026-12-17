@@ -1,14 +1,21 @@
 {
-  "name": "Dr. Bean (Python + uv)",
+  "name": "MuJoCo Box (Physical AI Hackathon)",
   "dockerComposeFile": "../compose.yaml",
   "service": "mujoco-sim",
   "workspaceFolder": "/app",
   "remoteUser": "appuser",
   "overrideCommand": false,
-  "forwardPorts": [8080],
+  "forwardPorts": [
+    8080,
+    8090
+  ],
   "portsAttributes": {
     "8080": {
       "label": "MuJoCo WebViewer",
+      "onAutoForward": "notify"
+    },
+    "8090": {
+      "label": "Pareto frontier",
       "onAutoForward": "notify"
     }
   },
@@ -17,12 +24,14 @@
       "extensions": [
         "ms-python.python",
         "ms-python.vscode-pylance",
-        "charliermarsh.ruff"
+        "charliermarsh.ruff",
+        "anthropic.claude-code"
       ],
       "settings": {
         "python.defaultInterpreterPath": "/app/.venv/bin/python",
         "python.terminal.activateEnvironment": true
       }
     }
-  }
+  },
+  "postCreateCommand": "uv sync && (bash scripts/install_piart.sh || echo 'PiArt CLI not installed yet: run bash scripts/install_piart.sh')"
 }

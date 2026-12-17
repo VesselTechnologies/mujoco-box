@@ -110,8 +110,10 @@ class SimAgent:
         feed: AgentFeed,
         config: PlaygroundConfig,
         usage: UsageMeter | None = None,
+        system_suffix: str = "",
     ):
         self.usage = usage
+        self.system_suffix = system_suffix
         self.sim = sim
         self.tools = tools
         self.feed = feed
@@ -122,7 +124,9 @@ class SimAgent:
 
     def _history_for(self, project_name: str) -> list[dict[str, Any]]:
         if project_name not in self._histories:
-            self._histories[project_name] = [{"role": "system", "content": SYSTEM_PROMPT}]
+            self._histories[project_name] = [
+                {"role": "system", "content": SYSTEM_PROMPT + ("\n\n" + self.system_suffix if self.system_suffix else "")}
+            ]
         return self._histories[project_name]
 
     def _call_llm(self, messages: list[dict[str, Any]]) -> Any:
