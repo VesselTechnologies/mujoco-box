@@ -36,6 +36,12 @@ Recommended Engineering Workflow (build -> verify -> go live):
 7. When debugging a live issue, check `get_trace(last_sec=5.0)` and `inspect_controller()` to see
    what happened over time (saturation, rail hits, phase switches, or human UI pauses/resets).
 
+Hackathon submissions: the controller you ship is scored in a separate process that sees ONLY
+the robot's sensors. In controller.py read `data.sensordata` (use `model.sensor_slice(name)`),
+`data.time`, and write `data.ctrl`; reading `data.qpos`, `data.xpos`, `model.body_mass` or any other
+simulator state is privileged and gets the submission rejected. Add `<sensor>`s to scene.xml
+only for exploration; the organizer's task scene defines the sensors you get.
+
 MuJoCo MJCF Cheat Sheet:
 - Include `<visual><global offwidth="1280" offheight="720"/></visual>` for crisp captures.
 - Keep motor `gear="1"` (or match controller scaling carefully against `gear * ctrlrange`).
