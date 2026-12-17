@@ -250,6 +250,9 @@ def evaluate(project: str, note: str = "", tokens: int | None = None,
     result: dict[str, Any] = {}
     if (cdir / "result.json").exists():
         result = json.loads((cdir / "result.json").read_text(encoding="utf-8"))
+        if note:  # the note becomes the leaderboard hover tagline when this candidate is submitted
+            result["approach"] = " ".join(note.split())[:200]
+            (cdir / "result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     privileged = code == 2
     summary = _summary_from_log(log)
     row = {
@@ -324,3 +327,41 @@ def status(project: str) -> str:
     out = [f"projects/{project}: {len(rows)} candidates, frontier = {sorted(front) or 'none yet'}"]
     out += [("* " if r["id"] in front else "  ") + describe(r) for r in rows[-15:]]
     return "\n".join(out)
+
+
+class TaskWorld:
+    """Runs a task kit's world script in the live viewer: metrics.reset/begin on every reset (a new
+    seed each episode), metrics.observe every physics step (moving people, doors, safety stops),
+    and announces the episode result. The evaluator does the same, so the viewer shows what scores."""
+
+    def __init__(self, kit_dir: Path, log=print):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(f"task_metrics_{kit_dir.name}", kit_dir / "metrics.py")
+        self.metrics = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.metrics)
+        self.seed, self.ctx, self.done_at, self.log = 0, None, None, log
+
+    def on_reset(self, model, data) -> None:
+        import mujoco
+        import numpy as np
+
+        self.seed += 1
+        mujoco.mj_resetData(model, data)
+        if model.nkey:
+            mujoco.mj_resetDataKeyframe(model, data, 0)
+        self.metrics.reset(model, data, np.random.default_rng(self.seed))
+        mujoco.mj_forward(model, data)
+        self.ctx, self.done_at = self.metrics.begin(model, data), None
+
+    def on_step(self, model, data) -> None:
+        if self.ctx is None or self.done_at is not None:
+            return
+        self.metrics.observe(model, data, self.ctx)
+        done = getattr(self.metrics, "done", None)
+        if done is not None and done(self.ctx):
+            self.done_at = float(data.time)
+            m = self.metrics.finish(model, data, self.ctx)
+            why = self.ctx.get("stopped") if isinstance(self.ctx, dict) else None
+            self.log(f"[hackathon] episode seed {self.seed}: metric_1={m['metric_1']:.1f} "
+                     f"metric_2={m['metric_2']:.2f}" + (f"  ({why})" if why else ""))

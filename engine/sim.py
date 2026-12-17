@@ -188,6 +188,9 @@ class SimEngine:
         self._sim_thread_id: int | None = None
         self._stop_event = threading.Event()
         self.viewer_ready = threading.Event()
+        # Optional task world (hackathon mode): on_reset(model, data) after every reset and
+        # on_step(model, data) after every physics step, e.g. moving people and doors.
+        self.task_world: Any = None
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -508,6 +511,8 @@ class SimEngine:
                 qvel_noise=0.6 * noise,
                 keyframe=keyframe,
             )
+            if self.task_world is not None:
+                self.task_world.on_reset(self.model, self.data)
             self._active_forces.clear()
             self._ctrl_targets.clear()
             self._telemetry.clear()
@@ -960,6 +965,8 @@ class SimEngine:
                     for _ in range(substeps):
                         self._apply_controls()
                         mujoco.mj_step(self.model, self.data)
+                        if self.task_world is not None:
+                            self.task_world.on_step(self.model, self.data)
                     ctrl_snap = self._controller.state_snapshot() if self._controller else {}
                     self._telemetry.record(self.model, self.data, ctrl_state=ctrl_snap)
                     if frame_idx % 6 == 0 and ctrl_snap:

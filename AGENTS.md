@@ -72,7 +72,7 @@ Loop:
 1. Edit `projects/<id>/controller.py` (`init(model, data) -> state` optional, `step(model, data, state)`).
 2. Debug quickly however you like (e.g. a short script with `mujoco` that loads
    `kits/<id>/scene.xml` and steps your controller); the live viewer shows the saved version.
-3. Score it: `uv run hackathon.py eval --project <id> --note "what changed"`.
+3. Score it: `uv run hackathon.py eval --project <id> --note "what changed"`. Write the note as a one-line tagline of the approach (e.g. "pure pursuit + lidar gap-following, 1.2 m/s"): it is shown when anyone hovers this point on the leaderboard.
    This runs the official sensor-only evaluator on the public seeds, snapshots the controller into
    `projects/<id>/candidates/cNNN/` (result.json, controller.py, agent_trace.jsonl, eval.log) and
    adds a point to the frontier page. `invalid: PRIVILEGED STATE READ` means you read simulator

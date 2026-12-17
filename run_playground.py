@@ -155,7 +155,7 @@ def _register_hackathon_tools(tools, sim: SimEngine) -> None:
         return hk.status(sim.workspace.project_name)
 
 
-def _watch_controller(sim: SimEngine, project: str, episode_sec: float) -> None:
+def _watch_controller(sim: SimEngine, project: str, episode_sec: float, rate_hz: float = 0.0) -> None:
     """Hackathon live view: restart the episode with the new controller whenever controller.py
     changes on disk (your coding agent saved it), and loop episodes of the task's length."""
     path = hk.PROJECTS_ROOT / project / "controller.py"
@@ -170,9 +170,12 @@ def _watch_controller(sim: SimEngine, project: str, episode_sec: float) -> None:
             if mtime != last:
                 last = mtime
                 sim.control("reset", reset_noise=0.02, source="hackathon")
-                print(sim.start_controller("controller.py", source="file-watch"), flush=True)
+                # the task's control rate, as in the evaluator (not every physics step)
+                print(sim.start_controller("controller.py", rate_hz=rate_hz, source="file-watch"), flush=True)
             elif episode_sec and sim.data.time >= episode_sec:
                 sim.control("reset", reset_noise=0.02, source="hackathon")
+            elif getattr(sim.task_world, "done_at", None) is not None and sim.data.time - sim.task_world.done_at > 3.0:
+                sim.control("reset", reset_noise=0.0, source="hackathon")   # lap done or safety stop: next seed
         except Exception as exc:  # a half-written file: try again on the next save
             print(f"[hackathon] controller not started: {exc}", flush=True)
 
@@ -234,7 +237,10 @@ def main() -> None:
         serve(args.frontier_port, args.team, background=True)
         print(f"[hackathon] task '{args.project}': viewer http://localhost:{args.port}  "
               f"frontier http://localhost:{args.frontier_port}", flush=True)
-        threading.Thread(target=_watch_controller, args=(sim, args.project, episode_sec),
+        if (kit / "metrics.py").exists():
+            sim.task_world = hk.TaskWorld(kit, log=lambda msg: print(msg, flush=True))
+        threading.Thread(target=_watch_controller,
+                         args=(sim, args.project, episode_sec, float(hk.task_spec(kit).get("controlHz") or 0)),
                          daemon=True, name="ctrl-watch").start()
 
     threading.Thread(target=_repl, args=(agent, sim), daemon=True).start()

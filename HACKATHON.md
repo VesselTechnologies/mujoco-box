@@ -35,7 +35,7 @@ uv run piart whoami                        # your team
 uv run piart kit                           # all task kits -> ./starter-kit/
 uv run hackathon.py load starter-kit       # -> projects/<task-id>/ (TASK.md, controller.py)
 uv run run_playground.py --hackathon <task-id>      # viewer :8080, frontier :8090
-uv run hackathon.py eval --project <task-id> --note "first try"   # score -> frontier point
+uv run hackathon.py eval --project <task-id> --note "PID wall-follow, 0.8 m/s"   # score -> frontier point; the note is your leaderboard hover tagline
 uv run hackathon.py submit-cmd c001 --project <task-id>           # exact submit command
 uv run piart submit --result ... --file ... --file ...
 uv run piart leaderboard --task <task-id>
