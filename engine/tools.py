@@ -2,22 +2,22 @@ from __future__ import annotations
 
 import json
 import time
-from typing import Any, Callable
+from typing import Annotated, Any, Literal
 
-from engine.sim_world import SimWorld
+from engine.sim import SimEngine
+from engine.tool_registry import ToolRegistry, ToolResult
 
 
-def _format_state(state: dict[str, Any]) -> str:
-    """Compact multi-line summary so logs/HUD show every body, joint, and actuator."""
+def format_sim_state(state: dict[str, Any]) -> str:
+    """Compact line-per-entity readout optimized for both LLM context and ImGui HUD."""
     lines = [
-        f"t={state['sim_time_sec']}s paused={state['paused']} eq={state['equality_count']}"
+        f"project={state['project']} t={state['sim_time_sec']}s paused={state['paused']} "
+        f"eq={state['equality_count']} controller={state['controller']}"
     ]
     if state["bodies"]:
         lines.append("Bodies:")
         for b in state["bodies"]:
-            lines.append(
-                f"  - {b['name']}: pos={b['pos']} vel={b['lin_vel']} ang={b['ang_vel']}"
-            )
+            lines.append(f"  - {b['name']}: pos={b['pos']} vel={b['lin_vel']} ang={b['ang_vel']}")
     else:
         lines.append("Bodies: (none)")
 
@@ -37,311 +37,214 @@ def _format_state(state: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def build_toolset(sim: SimWorld) -> tuple[dict[str, Callable[..., str]], list[dict[str, Any]]]:
-    """Create workspace-jailed file tools + live MuJoCo control tools."""
+def build_tools(sim: SimEngine) -> ToolRegistry:
+    """Register all workspace, project, controller, vision, and live MuJoCo tools."""
+    ws = sim.workspace
+    reg = ToolRegistry()
 
-    # --- Tool Implementations ---
+    # --- Projects ---
+    @reg.register()
+    def list_projects() -> str:
+        """List all isolated project subdirectories under projects/ and show the active project."""
+        return json.dumps({"active_project": ws.project_name, "projects": ws.list_projects()}, indent=2)
+
+    @reg.register()
+    def use_project(
+        name: Annotated[str, "Project name (1-64 chars: letters, digits, '_' or '-')."],
+        scene_xml: Annotated[str | None, "Optional initial MJCF XML when creating a new project."] = None,
+    ) -> str:
+        """Switch to an existing project or create a new isolated project under projects/<name>/."""
+        return sim.use_project(name, scene_xml=scene_xml)
+
+    # --- Standard Agent Harness Tools (jailed to active project) ---
+    @reg.register()
+    def list_files(
+        subdir: Annotated[str, "Optional subdirectory relative to active project."] = "",
+        include_history: Annotated[bool, "Include scene backup history files."] = False,
+    ) -> str:
+        """List files inside the active project directory."""
+        return json.dumps({"project": ws.project_name, "files": ws.list_files(subdir, include_history)}, indent=2)
+
+    @reg.register()
+    def read_file(
+        path: Annotated[str, "Relative file path inside active project (e.g. 'scene.xml', 'controller.py')."],
+        start_line: Annotated[int | None, "Optional 1-indexed first line to read."] = None,
+        end_line: Annotated[int | None, "Optional 1-indexed last line to read."] = None,
+    ) -> str:
+        """Read a text file inside the active project directory."""
+        return ws.read_file(path, start_line=start_line, end_line=end_line)
+
+    @reg.register()
+    def write_file(
+        path: Annotated[str, "Relative file path inside active project."],
+        content: Annotated[str, "Complete file contents."],
+    ) -> str:
+        """Create or overwrite a file in the active project. Writing 'scene.xml' validates and live-reloads the viewer."""
+        target = ws.safe_path(path)
+        if target == ws.scene_path:
+            return sim.reload_scene(content)
+        ws.write_text(path, content)
+        note = (
+            " Note: active controller updated — call start_controller to hot-reload."
+            if sim.active_controller_path == target
+            else ""
+        )
+        return f"Wrote {len(content)} chars to projects/{ws.project_name}/{ws.rel(target)}.{note}"
+
+    @reg.register()
+    def edit_file(
+        path: Annotated[str, "Relative file path inside active project."],
+        old_text: Annotated[str, "Exact unique snippet to replace."],
+        new_text: Annotated[str, "Replacement text."],
+    ) -> str:
+        """Apply a targeted search-and-replace edit. Editing 'scene.xml' validates and live-reloads the viewer."""
+        target, updated = ws.patch_text(path, old_text, new_text)
+        if target == ws.scene_path:
+            return sim.reload_scene(updated)
+        target.write_text(updated, encoding="utf-8")
+        note = (
+            " Note: active controller updated — call start_controller to hot-reload."
+            if sim.active_controller_path == target
+            else ""
+        )
+        return f"Edited projects/{ws.project_name}/{ws.rel(target)}.{note}"
+
+    @reg.register()
+    def delete_file(path: Annotated[str, "Non-core file path inside active project to remove."]) -> str:
+        """Delete a file inside the active project directory."""
+        rel = ws.delete_file(path)
+        return f"Deleted projects/{ws.project_name}/{rel}."
+
+    @reg.register()
+    def grep_files(
+        pattern: Annotated[str, "Regular expression to search for."],
+        glob: Annotated[str, "Optional filename glob filter, e.g. '*.py' or '*.xml'."] = "*",
+    ) -> str:
+        """Search files inside the active project with a regex pattern."""
+        matches = ws.grep(pattern, glob=glob)
+        return "\n".join(matches) if matches else "No matches found."
+
+    @reg.register()
+    def run_shell(
+        command: Annotated[str, "Shell command to execute inside the active project directory."],
+        timeout_sec: Annotated[float, "Timeout in seconds (1 to 60)."] = 15.0,
+    ) -> str:
+        """Run a shell command inside the active project directory (python scripts, tests, checks)."""
+        extra_env = {"MUJOCO_GL": sim.renderer.working_backend} if sim.renderer.working_backend else None
+        return ws.run_shell(command, timeout_sec=timeout_sec, extra_env=extra_env)
+
+    # --- Live Controllers ---
+    @reg.register()
+    def start_controller(
+        path: Annotated[str, "Python script path inside active project."] = "controller.py",
+        function_name: Annotated[str, "Step callback name (`step(model, data, state)` or `step(model, data)`)."] = "step",
+        rate_hz: Annotated[float, "Control loop rate in Hz (0 = run every physics step)."] = 0.0,
+    ) -> str:
+        """Dry-run (10 steps) and attach a live Python controller to drive actuators in real time."""
+        return sim.start_controller(path=path, function_name=function_name, rate_hz=rate_hz)
+
+    @reg.register()
+    def stop_controller() -> str:
+        """Stop the currently active live Python controller."""
+        return sim.stop_controller()
+
+    # --- Vision ---
+    @reg.register()
+    def capture_image(
+        camera: Annotated[str | None, "Optional named MJCF camera."] = None,
+        azimuth: Annotated[float, "Free-camera yaw in degrees."] = 135.0,
+        elevation: Annotated[float, "Free-camera pitch in degrees."] = -25.0,
+        distance: Annotated[float, "Free-camera distance in meters (0 = auto-frame scene)."] = 0.0,
+        lookat: Annotated[list[float] | None, "Optional [x, y, z] camera target."] = None,
+        width: Annotated[int, "Image width in pixels."] = 640,
+        height: Annotated[int, "Image height in pixels."] = 480,
+    ) -> ToolResult:
+        """Render a PNG screenshot of the live simulation to renders/ and inspect it visually."""
+        out_path, summary = sim.capture_image(
+            camera=camera,
+            azimuth=azimuth,
+            elevation=elevation,
+            distance=distance,
+            lookat=lookat,
+            width=width,
+            height=height,
+        )
+        return ToolResult(text=summary, images=[out_path])
+
+    # --- Live MuJoCo Simulation ---
+    @reg.register()
     def get_sim_state() -> str:
-        state = sim.submit(sim.op_get_state)
-        return _format_state(state)
+        """Read project, sim time, controller status, body poses/velocities, joints, actuators, and contacts."""
+        return format_sim_state(sim.get_state())
 
-    def read_scene() -> str:
-        return sim.scene_path.read_text(encoding="utf-8")
-
-    def write_scene(xml: str) -> str:
-        return sim.submit(lambda: sim.op_write_scene(xml))
-
+    @reg.register(batchable=True)
     def add_object(
-        name: str,
-        shape: str,
-        size: list[float],
-        pos: list[float],
-        rgba: list[float] | None = None,
-        mass: float = 1.0,
-        static: bool = False,
+        name: Annotated[str, "Unique body name, e.g. 'red_ball'."],
+        shape: Annotated[Literal["box", "sphere", "capsule", "cylinder", "plane"], "Primitive geom shape."],
+        size: Annotated[list[float], "box/plane:[hx,hy,hz]; sphere:[r]; capsule/cylinder:[r,half_len]."],
+        pos: Annotated[list[float], "Spawn [x, y, z] position in meters."],
+        rgba: Annotated[list[float] | None, "Optional [r, g, b, a] color in 0..1."] = None,
+        mass: Annotated[float, "Mass in kg (ignored when static=True)."] = 1.0,
+        static: Annotated[bool, "If True, fixed in world (no freejoint)."] = False,
     ) -> str:
-        return sim.submit(
-            lambda: sim.op_add_object(
-                name=name,
-                shape=shape,
-                size=size,
-                pos=pos,
-                rgba=rgba,
-                mass=mass,
-                static=static,
-            )
-        )
+        """Spawn a primitive body while keeping existing bodies and sim time intact (auto-batched per turn)."""
+        return sim.add_object(name=name, shape=shape, size=size, pos=pos, rgba=rgba, mass=mass, static=static)
 
-    def remove_object(name: str) -> str:
-        return sim.submit(lambda: sim.op_remove_object(name))
+    @reg.register(batchable=True)
+    def remove_object(name: Annotated[str, "Name of the body to remove."]) -> str:
+        """Remove a named body while preserving remaining bodies and sim time (auto-batched per turn)."""
+        return sim.remove_object(name)
 
+    @reg.register()
     def apply_force(
-        body_name: str,
-        force: list[float],
-        torque: list[float] | None = None,
-        duration_sec: float = 0.25,
+        body_name: Annotated[str, "Target body name."],
+        force: Annotated[list[float], "World-frame force [fx, fy, fz] in Newtons."],
+        torque: Annotated[list[float] | None, "Optional world-frame torque [tx, ty, tz] in N*m."] = None,
+        duration_sec: Annotated[float, "Duration in seconds."] = 0.25,
     ) -> str:
-        return sim.submit(
-            lambda: sim.op_apply_force(
-                body_name=body_name,
-                force=force,
-                torque=torque,
-                duration_sec=duration_sec,
-            )
-        )
+        """Apply a temporary world-frame force/torque wrench to a body."""
+        return sim.apply_force(body_name=body_name, force=force, torque=torque, duration_sec=duration_sec)
 
-    def set_actuator_ctrl(actuator_name: str, value: float) -> str:
-        return sim.submit(lambda: sim.op_set_actuator_ctrl(actuator_name, value))
+    @reg.register()
+    def set_actuator_ctrl(
+        actuator_name: Annotated[str, "Named MJCF actuator."],
+        value: Annotated[float, "Persistent control target written to data.ctrl."],
+    ) -> str:
+        """Set a persistent control value on a named MJCF actuator."""
+        return sim.set_actuator_ctrl(actuator_name=actuator_name, value=value)
 
+    @reg.register()
+    def set_joint_state(
+        joint_name: Annotated[str, "Named hinge or slide joint."],
+        qpos: Annotated[float | None, "Joint position (rad or m)."] = None,
+        qvel: Annotated[float | None, "Joint velocity (rad/s or m/s)."] = None,
+    ) -> str:
+        """Set position and/or velocity directly on a hinge or slide joint."""
+        return sim.set_joint_state(joint_name=joint_name, qpos=qpos, qvel=qvel)
+
+    @reg.register()
     def set_body_pose(
-        body_name: str,
-        pos: list[float] | None = None,
-        vel: list[float] | None = None,
-        ang_vel: list[float] | None = None,
+        body_name: Annotated[str, "Freejoint body name."],
+        pos: Annotated[list[float] | None, "Optional [x, y, z] position."] = None,
+        vel: Annotated[list[float] | None, "Optional [vx, vy, vz] linear velocity ([0,0,0] also zeros spin)."] = None,
+        ang_vel: Annotated[list[float] | None, "Optional [wx, wy, wz] angular velocity."] = None,
     ) -> str:
-        return sim.submit(
-            lambda: sim.op_set_body_pose(
-                body_name=body_name,
-                pos=pos,
-                vel=vel,
-                ang_vel=ang_vel,
-            )
-        )
+        """Teleport or set linear/angular velocity on a freejoint body."""
+        return sim.set_body_pose(body_name=body_name, pos=pos, vel=vel, ang_vel=ang_vel)
 
-    def control_sim(action: str) -> str:
-        return sim.submit(lambda: sim.op_control(action))
+    @reg.register()
+    def control_sim(action: Annotated[Literal["play", "pause", "reset"], "Playback command."]) -> str:
+        """Play, pause, or reset the live physics simulation."""
+        return sim.control(action)
 
-    def wait_and_observe(seconds: float = 1.5) -> str:
+    @reg.register()
+    def wait_and_observe(
+        seconds: Annotated[float, "Real-time seconds to observe (0.1 to 10.0)."] = 1.5,
+    ) -> str:
+        """Let live physics run for N seconds and return the updated simulation state."""
         clamped = max(0.1, min(float(seconds), 10.0))
         sim.feed.set_status(f"OBSERVING LIVE PHYSICS ({clamped:.1f}s)...")
         time.sleep(clamped)
-        state = sim.submit(sim.op_get_state)
-        return _format_state(state)
+        return format_sim_state(sim.get_state())
 
-    def list_workspace() -> str:
-        files = sorted(
-            str(p.relative_to(sim.workspace_dir))
-            for p in sim.workspace_dir.rglob("*")
-            if p.is_file() and not p.is_relative_to(sim.history_dir)
-        )
-        return json.dumps(files, indent=2)
-
-    def read_workspace_file(path: str) -> str:
-        target = sim.safe_path(path)
-        return target.read_text(encoding="utf-8")
-
-    def write_workspace_file(path: str, content: str) -> str:
-        target = sim.safe_path(path)
-        if target == sim.scene_path:
-            return write_scene(content)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
-        return f"Wrote {len(content)} chars to workspace/{path}."
-
-    registry: dict[str, Callable[..., str]] = {
-        "get_sim_state": get_sim_state,
-        "read_scene": read_scene,
-        "write_scene": write_scene,
-        "add_object": add_object,
-        "remove_object": remove_object,
-        "apply_force": apply_force,
-        "set_actuator_ctrl": set_actuator_ctrl,
-        "set_body_pose": set_body_pose,
-        "control_sim": control_sim,
-        "wait_and_observe": wait_and_observe,
-        "list_workspace": list_workspace,
-        "read_workspace_file": read_workspace_file,
-        "write_workspace_file": write_workspace_file,
-    }
-
-    schemas: list[dict[str, Any]] = [
-        {
-            "type": "function",
-            "function": {
-                "name": "get_sim_state",
-                "description": "Read sim time, pause status, body poses/velocities/angular velocities, joint positions/velocities, actuator ctrl values, equality count, and contacts.",
-                "parameters": {"type": "object", "properties": {}},
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "read_scene",
-                "description": "Read the current MJCF XML in workspace/scene.xml.",
-                "parameters": {"type": "object", "properties": {}},
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "write_scene",
-                "description": "Replace workspace/scene.xml with new MJCF XML and live-reload the viewer (runs a 10-step NaN stability check before swapping). Use for joints, actuators, equality constraints, ramps, or full redesigns.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "xml": {"type": "string", "description": "Complete valid MuJoCo MJCF XML string."}
-                    },
-                    "required": ["xml"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "add_object",
-                "description": "Spawn a new body (box, sphere, capsule, cylinder, plane) into the live simulation while keeping existing bodies and sim time in place.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "name": {"type": "string", "description": "Unique body name, e.g. 'red_ball'."},
-                        "shape": {
-                            "type": "string",
-                            "enum": ["box", "sphere", "capsule", "cylinder", "plane"],
-                        },
-                        "size": {
-                            "type": "array",
-                            "items": {"type": "number"},
-                            "description": "box/plane: [hx,hy,hz]; sphere: [radius]; capsule/cylinder: [radius, half_length].",
-                        },
-                        "pos": {
-                            "type": "array",
-                            "items": {"type": "number"},
-                            "description": "[x, y, z] spawn coordinates in meters.",
-                        },
-                        "rgba": {
-                            "type": "array",
-                            "items": {"type": "number"},
-                            "description": "Optional [r, g, b, a] color from 0 to 1.",
-                        },
-                        "mass": {"type": "number", "description": "Mass in kg (ignored if static=true)."},
-                        "static": {"type": "boolean", "description": "If true, fixed in world (no freejoint)."},
-                    },
-                    "required": ["name", "shape", "size", "pos"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "remove_object",
-                "description": "Remove a named body from the live simulation while preserving remaining bodies and sim time.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"name": {"type": "string"}},
-                    "required": ["name"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "apply_force",
-                "description": "Apply a temporary world-frame force [fx, fy, fz] (and optional torque) to a body for duration_sec.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "body_name": {"type": "string"},
-                        "force": {"type": "array", "items": {"type": "number"}},
-                        "torque": {"type": "array", "items": {"type": "number"}},
-                        "duration_sec": {"type": "number", "description": "How long to push (e.g. 0.25)."},
-                    },
-                    "required": ["body_name", "force"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "set_actuator_ctrl",
-                "description": "Set a persistent control target (`data.ctrl`) on a named MJCF actuator (e.g. motor torque, velocity servo, or position servo). Persists across steps until changed or reset.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "actuator_name": {"type": "string"},
-                        "value": {"type": "number"},
-                    },
-                    "required": ["actuator_name", "value"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "set_body_pose",
-                "description": "Teleport or set linear velocity [vx, vy, vz] and/or angular velocity [wx, wy, wz] on a freejoint body. Setting vel=[0,0,0] without ang_vel also stops spin.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "body_name": {"type": "string"},
-                        "pos": {"type": "array", "items": {"type": "number"}},
-                        "vel": {"type": "array", "items": {"type": "number"}},
-                        "ang_vel": {"type": "array", "items": {"type": "number"}},
-                    },
-                    "required": ["body_name"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "control_sim",
-                "description": "Play, pause, or reset the live physics simulation.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "action": {"type": "string", "enum": ["play", "pause", "reset"]}
-                    },
-                    "required": ["action"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "wait_and_observe",
-                "description": "Let live real-time physics run for N seconds (0.1 to 10.0) so you can watch what happens, then return the updated simulation state.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"seconds": {"type": "number"}},
-                    "required": ["seconds"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "list_workspace",
-                "description": "List files inside the sandboxed workspace directory.",
-                "parameters": {"type": "object", "properties": {}},
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "read_workspace_file",
-                "description": "Read a file inside workspace/.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"path": {"type": "string"}},
-                    "required": ["path"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "write_workspace_file",
-                "description": "Write a file inside workspace/ (e.g., notes or alternative XML presets).",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "path": {"type": "string"},
-                        "content": {"type": "string"},
-                    },
-                    "required": ["path", "content"],
-                },
-            },
-        },
-    ]
-
-    return registry, schemas
+    return reg

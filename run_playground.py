@@ -1,22 +1,68 @@
 from __future__ import annotations
 
+import argparse
 import threading
 from pathlib import Path
 
 from engine.agent import SimAgent
-from engine.sim_world import AgentFeed, SimWorld
+from engine.config import PlaygroundConfig
+from engine.feed import AgentFeed
+from engine.sim import SimEngine
+from engine.tools import build_tools
+from engine.workspace import ProjectWorkspace
 
-WORKSPACE_DIR = Path(__file__).parent / "workspace"
-HTTP_PORT = 8080
-LM_STUDIO_URL = "http://host.containers.internal:1234/v1"
-MODEL_ID = "qwen/qwen4-35b-a3b"
+HELP_TEXT = """\
+Slash commands:
+  /projects          List isolated projects
+  /project <name>    Switch to or create project <name>
+  /shot              Capture a PNG frame right now into projects/<active>/renders/
+  /ctrl stop         Stop the active live Python controller
+  /reset             Reset the current simulation
+  /help              Show this help
+  quit               Exit the playground
+"""
 
 
-def interactive_agent_loop(agent: SimAgent, sim: SimWorld) -> None:
-    print("Type a goal for the agent (or 'quit' to exit).")
+def _handle_slash(cmd: str, sim: SimEngine) -> bool:
+    parts = cmd.split(maxsplit=1)
+    head = parts[0].lower()
+    arg = parts[1].strip() if len(parts) > 1 else ""
+
+    if head == "/help":
+        print(HELP_TEXT, flush=True)
+        return True
+    if head == "/projects":
+        print(
+            f"Active: {sim.workspace.project_name} | All: {sim.workspace.list_projects()}",
+            flush=True,
+        )
+        return True
+    if head == "/project":
+        print(sim.use_project(arg) if arg else "Usage: /project <name>", flush=True)
+        return True
+    if head == "/shot":
+        try:
+            _, summary = sim.capture_image()
+            print(summary, flush=True)
+        except Exception as exc:
+            print(f"Screenshot failed: {exc}", flush=True)
+        return True
+    if head == "/ctrl" and arg.lower() == "stop":
+        print(sim.stop_controller(), flush=True)
+        return True
+    if head == "/reset":
+        print(sim.control("reset"), flush=True)
+        return True
+    return False
+
+
+def _repl(agent: SimAgent, sim: SimEngine) -> None:
+    sim.viewer_ready.wait(timeout=10.0)
+    print(f"\nActive project: projects/{sim.workspace.project_name}/", flush=True)
+    print("Type a goal for the agent, /help for commands, or 'quit' to exit.", flush=True)
     while True:
         try:
-            goal = input("\nGoal > ").strip()
+            goal = input(f"\n[{sim.workspace.project_name}] Goal > ").strip()
         except (EOFError, KeyboardInterrupt):
             sim.stop()
             break
@@ -26,28 +72,42 @@ def interactive_agent_loop(agent: SimAgent, sim: SimWorld) -> None:
         if goal.lower() in {"quit", "exit"}:
             sim.stop()
             break
+        if goal.startswith("/") and _handle_slash(goal, sim):
+            continue
 
         agent.run_goal(goal)
 
 
-if __name__ == "__main__":
-    feed = AgentFeed(WORKSPACE_DIR / "agent_trace.jsonl")
-    sim = SimWorld(WORKSPACE_DIR, feed)
-    agent = SimAgent(
-        sim=sim,
-        feed=feed,
-        base_url=LM_STUDIO_URL,
-        model_id=MODEL_ID,
+def main() -> None:
+    parser = argparse.ArgumentParser(description="MuJoCo LLM Agent Playground")
+    parser.add_argument("--project", default="default", help="Initial project subdirectory")
+    parser.add_argument("--port", type=int, default=8080, help="WebViewer HTTP port")
+    parser.add_argument("--model", default="qwen/qwen4-35b-a3b", help="LM Studio model ID")
+    parser.add_argument("--url", default="http://host.containers.internal:1234/v1", help="LM Studio API base URL")
+    parser.add_argument("--no-vision", action="store_true", help="Save PNGs without attaching to LLM messages")
+    args = parser.parse_args()
+
+    config = PlaygroundConfig(
+        projects_root=Path(__file__).parent / "projects",
+        default_project=args.project,
+        http_port=args.port,
+        lm_studio_url=args.url,
+        model_id=args.model,
+        vision_enabled=not args.no_vision,
     )
 
-    worker = threading.Thread(
-        target=interactive_agent_loop,
-        args=(agent, sim),
-        daemon=True,
-    )
-    worker.start()
+    workspace = ProjectWorkspace(config.projects_root, config.default_project)
+    feed = AgentFeed(workspace.trace_path, project_name=workspace.project_name)
+    sim = SimEngine(workspace=workspace, feed=feed)
+    tools = build_tools(sim)
+    agent = SimAgent(sim=sim, tools=tools, feed=feed, config=config)
 
+    threading.Thread(target=_repl, args=(agent, sim), daemon=True).start()
     try:
-        sim.run_viewer_loop(http_port=HTTP_PORT)
+        sim.run_viewer_loop(http_port=config.http_port)
     except KeyboardInterrupt:
         sim.stop()
+
+
+if __name__ == "__main__":
+    main()
