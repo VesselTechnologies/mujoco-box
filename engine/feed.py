@@ -46,6 +46,7 @@ class AgentFeed:
         self._controller = "none"
         self._controller_loaded = False
         self._controller_active = False
+        self._controller_vars = ""
         self._last_shot = ""
         self._trace_file = trace_file
         self._trace_file.parent.mkdir(parents=True, exist_ok=True)
@@ -60,6 +61,7 @@ class AgentFeed:
             self._controller = "none"
             self._controller_loaded = False
             self._controller_active = False
+            self._controller_vars = ""
             self._last_shot = ""
             self._status = "IDLE (Waiting for a goal)"
 
@@ -78,6 +80,12 @@ class AgentFeed:
             self._controller = status
             self._controller_loaded = loaded
             self._controller_active = active
+            if not loaded:
+                self._controller_vars = ""
+
+    def set_controller_vars(self, summary: str) -> None:
+        with self._lock:
+            self._controller_vars = summary
 
     def set_last_shot(self, rel_path: str) -> None:
         with self._lock:
@@ -93,6 +101,7 @@ class AgentFeed:
         entry = TraceEntry(timestamp=ts, kind=kind, text=text.strip())
         with self._lock:
             self._entries.append(entry)
+            self._trace_file.parent.mkdir(parents=True, exist_ok=True)
             with self._trace_file.open("a", encoding="utf-8") as f:
                 f.write(
                     json.dumps(
@@ -113,6 +122,7 @@ class AgentFeed:
                 "controller": self._controller,
                 "controller_loaded": self._controller_loaded,
                 "controller_active": self._controller_active,
+                "controller_vars": self._controller_vars,
                 "last_shot": self._last_shot,
                 "entries": list(self._entries),
             }
@@ -126,11 +136,15 @@ class AgentHudPlugin(plugin.ViewerPlugin):
         feed: AgentFeed,
         on_toggle_controller: Callable[[], None] | None = None,
         on_reload_controller: Callable[[], None] | None = None,
+        on_reset_sim: Callable[[], None] | None = None,
+        on_poke_sim: Callable[[], None] | None = None,
     ):
         super().__init__()
         self._feed = feed
         self._on_toggle_controller = on_toggle_controller
         self._on_reload_controller = on_reload_controller
+        self._on_reset_sim = on_reset_sim
+        self._on_poke_sim = on_poke_sim
 
     def _safe_invoke(self, cb: Callable[[], None] | None) -> None:
         if cb is None:
@@ -147,6 +161,8 @@ class AgentHudPlugin(plugin.ViewerPlugin):
             imgui.TextUnformatted(f"Project: {snap['project']}")
             imgui.TextUnformatted(f"Status: {snap['status']}")
             imgui.TextUnformatted(f"Controller: {snap['controller']}")
+            if snap["controller_vars"]:
+                imgui.TextUnformatted(f"Ctrl State: {snap['controller_vars']}")
 
             if self._on_toggle_controller is not None:
                 if snap["controller_loaded"]:
@@ -165,6 +181,16 @@ class AgentHudPlugin(plugin.ViewerPlugin):
                     imgui.SameLine()
                     if imgui.Button("Reload###ReloadCtrlBtn"):
                         self._safe_invoke(self._on_reload_controller)
+
+                if self._on_reset_sim is not None:
+                    imgui.SameLine()
+                    if imgui.Button("Reset Sim###ResetSimBtn"):
+                        self._safe_invoke(self._on_reset_sim)
+
+                if self._on_poke_sim is not None:
+                    imgui.SameLine()
+                    if imgui.Button("Poke###PokeSimBtn"):
+                        self._safe_invoke(self._on_poke_sim)
 
             if snap["last_shot"]:
                 imgui.TextUnformatted(f"Last Shot: {snap['last_shot']}")

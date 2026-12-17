@@ -7,6 +7,7 @@ import queue
 import threading
 import time
 import traceback
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterator, TypeVar
@@ -17,6 +18,15 @@ from mujoco.studio import app as studio_app
 from mujoco.studio import launch_web, viewer_protocol
 
 from engine.controller import LiveController
+from engine.diagnostics import (
+    JOINT_TYPES,
+    TelemetryRingBuffer,
+    inspect_model_physics,
+    render_trace_plot,
+    reset_with_noise,
+    run_headless_rollout,
+    summarize_trace,
+)
 from engine.feed import AgentFeed, AgentHudPlugin
 from engine.renderer import OffscreenRenderer
 from engine.workspace import DEFAULT_SCENE_XML, ProjectWorkspace, validate_project_name
@@ -29,13 +39,6 @@ GEOM_TYPES = {
     "capsule": mujoco.mjtGeom.mjGEOM_CAPSULE,
     "cylinder": mujoco.mjtGeom.mjGEOM_CYLINDER,
     "plane": mujoco.mjtGeom.mjGEOM_PLANE,
-}
-
-JOINT_TYPES = {
-    int(mujoco.mjtJoint.mjJNT_FREE): "free",
-    int(mujoco.mjtJoint.mjJNT_BALL): "ball",
-    int(mujoco.mjtJoint.mjJNT_SLIDE): "slide",
-    int(mujoco.mjtJoint.mjJNT_HINGE): "hinge",
 }
 
 
@@ -150,11 +153,7 @@ def _describe_model(model: mujoco.MjModel) -> str:
 
 
 class SimEngine:
-    """Authoritative MuJoCo simulation + WebViewer loop.
-
-    All public mutating/inspecting methods are decorated with `@on_sim_thread`, so callers
-    on any thread can invoke them directly without manual queue/submit boilerplate.
-    """
+    """Authoritative MuJoCo simulation, live telemetry recorder, and WebViewer loop."""
 
     def __init__(
         self,
@@ -171,10 +170,13 @@ class SimEngine:
         mujoco.mj_forward(self.model, self.data)
 
         self.paused = False
+        self._rng = np.random.default_rng()
         self._active_forces: list[tuple[int, np.ndarray, float]] = []
         self._ctrl_targets: dict[str, float] = {}
         self._controller: LiveController | None = None
         self._last_controller_error: str | None = None
+        self._telemetry = TelemetryRingBuffer(maxlen=600)
+        self._recent_events: deque[str] = deque(maxlen=12)
 
         self._batch_spec: mujoco.MjSpec | None = None
         self._batch_dirty = False
@@ -194,7 +196,10 @@ class SimEngine:
         """Enqueue a non-blocking action onto the physics thread (safe to call from ImGui HUD)."""
         self._cmd_queue.put((fn, None))
 
-    # --- Internal swap/commit helpers (called on sim thread) ---
+    def _note_event(self, text: str) -> None:
+        self._recent_events.append(f"[t={self.data.time:.2f}s] {text}")
+
+    # --- Internal swap/commit helpers ---
     def _detach_controller(self, reason: str = "") -> None:
         if self._controller is not None:
             self._controller.active = False
@@ -222,6 +227,7 @@ class SimEngine:
         self.model = new_model
         self.data = new_data
         self._active_forces.clear()
+        self._telemetry.clear()
 
     def _commit_spec(self, spec: mujoco.MjSpec, preserve_state: bool) -> None:
         new_model = spec.compile()
@@ -235,8 +241,14 @@ class SimEngine:
     @on_sim_thread
     def use_project(self, name: str, scene_xml: str | None = None) -> str:
         clean = validate_project_name(name)
-        target_scene = (self.workspace.projects_root / clean) / "scene.xml"
+        # Avoid tearing down the controller & reloading the browser when already on this project
+        if clean == self.workspace.project_name and scene_xml is None:
+            return (
+                f"Already on project '{clean}' (no reload needed). "
+                f"{_describe_model(self.model)}"
+            )
 
+        target_scene = (self.workspace.projects_root / clean) / "scene.xml"
         if scene_xml is not None:
             candidate = mujoco.MjModel.from_xml_string(scene_xml)
             _stability_check(candidate)
@@ -254,6 +266,8 @@ class SimEngine:
         mujoco.mj_forward(self.model, self.data)
         self._active_forces.clear()
         self._ctrl_targets.clear()
+        self._telemetry.clear()
+        self._recent_events.clear()
         self.paused = False
 
         self.feed.reset_for_project(self.workspace.trace_path, clean)
@@ -270,6 +284,7 @@ class SimEngine:
         self.workspace.backup_scene()
         self.workspace.scene_path.write_text(xml_content, encoding="utf-8")
         self._swap_model(candidate, preserve_state=False)
+        self._note_event("Scene reloaded (controller detached)")
         summary = _describe_model(candidate)
         self.feed.log("SIM", f"Loaded scene.xml -> {summary}")
         return f"Scene compiled and reloaded live. {summary}"
@@ -292,7 +307,6 @@ class SimEngine:
 
     @contextlib.contextmanager
     def batch_edits(self) -> Iterator[None]:
-        """Coalesce multiple add_object/remove_object calls into a single compile & reload."""
         self._begin_batch()
         try:
             yield
@@ -359,7 +373,7 @@ class SimEngine:
         self.feed.log("SIM", f"Removed body '{name}'")
         return f"Removed body '{name}' from the simulation."
 
-    # --- Physics actuation & state posing ---
+    # --- Physics actuation & posing ---
     @on_sim_thread
     def apply_force(
         self,
@@ -468,25 +482,43 @@ class SimEngine:
         return f"Updated '{body_name}' (pos={pos}, vel={vel}, ang_vel={ang_vel})."
 
     @on_sim_thread
-    def control(self, action: str) -> str:
+    def control(
+        self,
+        action: str,
+        *,
+        reset_noise: float = 0.08,
+        seed: int | None = None,
+        keyframe: int | None = None,
+        source: str = "agent",
+    ) -> str:
         action = action.lower()
+        detail = ""
         if action == "pause":
             self.paused = True
         elif action == "play":
             self.paused = False
         elif action == "reset":
-            mujoco.mj_resetData(self.model, self.data)
-            mujoco.mj_forward(self.model, self.data)
+            rng = np.random.default_rng(int(seed)) if seed is not None else self._rng
+            noise = max(0.0, float(reset_noise))
+            reset_with_noise(
+                self.model,
+                self.data,
+                rng=rng,
+                qpos_noise=noise,
+                qvel_noise=0.6 * noise,
+                keyframe=keyframe,
+            )
             self._active_forces.clear()
             self._ctrl_targets.clear()
+            self._telemetry.clear()
             if self._controller is not None:
                 was_active = self._controller.active
                 try:
                     self._controller.attach(self.model, self.data)
                     self._controller.active = was_active
-                    status_prefix = "RUNNING" if was_active else "PAUSED"
+                    prefix = "RUNNING" if was_active else "PAUSED"
                     self.feed.set_controller(
-                        f"{status_prefix} ({self._controller.label})",
+                        f"{prefix} ({self._controller.label})",
                         loaded=True,
                         active=was_active,
                     )
@@ -494,10 +526,54 @@ class SimEngine:
                     self._last_controller_error = f"{type(exc).__name__}: {exc}"
                     self._detach_controller("init failed on reset")
                     self.feed.log("ERROR", f"Controller re-init failed on reset: {exc}")
+            detail = f" (noise={noise:g})"
         else:
             raise ValueError("Action must be 'play', 'pause', or 'reset'.")
-        self.feed.log("SIM", f"Simulation control -> {action}")
-        return f"Simulation state set to '{action}' (t={self.data.time:.2f}s)."
+        self._note_event(f"{source} triggered sim {action}{detail}")
+        self.feed.log("SIM", f"Simulation control -> {action}{detail} ({source})")
+        return f"Simulation state set to '{action}'{detail} (t={self.data.time:.2f}s)."
+
+    @on_sim_thread
+    def poke(self, magnitude: float = 1.0, *, source: str = "UI") -> str:
+        """Inject a random velocity disturbance to test whether a controller truly recovers."""
+        mag = max(0.05, min(float(magnitude), 10.0))
+        kicks: list[str] = []
+        hinge_t = int(mujoco.mjtJoint.mjJNT_HINGE)
+        slide_t = int(mujoco.mjtJoint.mjJNT_SLIDE)
+        ball_t = int(mujoco.mjtJoint.mjJNT_BALL)
+        free_t = int(mujoco.mjtJoint.mjJNT_FREE)
+
+        for jid in range(self.model.njnt):
+            jt = int(self.model.jnt_type[jid])
+            dadr = int(self.model.jnt_dofadr[jid])
+            jname = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_JOINT, jid) or f"j{jid}"
+            if jt in (hinge_t, slide_t):
+                dv = float(self._rng.uniform(0.5 * mag, mag)) * float(self._rng.choice([-1.0, 1.0]))
+                self.data.qvel[dadr] += dv
+                kicks.append(f"{jname} {dv:+.2f}")
+            elif jt == ball_t:
+                dv = self._rng.uniform(-mag, mag, size=3)
+                self.data.qvel[dadr : dadr + 3] += dv
+                kicks.append(f"{jname} {[round(float(x), 2) for x in dv]}")
+
+        if not kicks:
+            for jid in range(self.model.njnt):
+                if int(self.model.jnt_type[jid]) == free_t:
+                    dadr = int(self.model.jnt_dofadr[jid])
+                    jname = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_JOINT, jid) or f"j{jid}"
+                    dv = self._rng.uniform(-mag, mag, size=2)
+                    self.data.qvel[dadr : dadr + 2] += dv
+                    kicks.append(f"{jname}_xy {[round(float(x), 2) for x in dv]}")
+
+        if not kicks:
+            return "No movable joints to poke."
+
+        mujoco.mj_forward(self.model, self.data)
+        self.paused = False
+        summary = ", ".join(kicks)
+        self._note_event(f"{source} poked sim ({summary})")
+        self.feed.log("SIM", f"Poked simulation ({source}): {summary}")
+        return f"Applied velocity disturbance ({summary}) at t={self.data.time:.2f}s."
 
     # --- Live controllers ---
     @on_sim_thread
@@ -506,6 +582,8 @@ class SimEngine:
         path: str = "controller.py",
         function_name: str = "step",
         rate_hz: float = 0.0,
+        *,
+        source: str = "agent",
     ) -> str:
         target = self.workspace.safe_path(path)
         if not target.exists():
@@ -520,11 +598,12 @@ class SimEngine:
         self._ctrl_targets.clear()
         self.paused = False
         self.feed.set_controller(f"RUNNING ({ctrl.label})", loaded=True, active=True)
+        self._note_event(f"{source} started controller {ctrl.label}")
         self.feed.log("CTRL", f"Attached live controller {ctrl.label} (10-step dry run passed)")
         return f"Controller '{ctrl.label}' passed 10-step dry run and is now running live."
 
     @on_sim_thread
-    def stop_controller(self) -> str:
+    def stop_controller(self, *, source: str = "agent") -> str:
         if self._controller is None:
             return "No controller is currently loaded."
         label = self._controller.label
@@ -533,14 +612,14 @@ class SimEngine:
         self._controller.active = False
         self.data.ctrl[:] = 0.0
         self.feed.set_controller(f"PAUSED ({label})", loaded=True, active=False)
-        self.feed.log("CTRL", f"Paused controller '{label}'")
+        self._note_event(f"{source} paused controller {label}")
+        self.feed.log("CTRL", f"Paused controller '{label}' ({source})")
         return f"Paused controller '{label}' (you can resume or reload it from the UI)."
 
     @on_sim_thread
-    def toggle_controller(self) -> str:
-        """Toggle the loaded controller ON/OFF (or load controller.py if none is attached yet)."""
+    def toggle_controller(self, *, source: str = "UI") -> str:
         if self._controller is None:
-            return self.start_controller("controller.py")
+            return self.start_controller("controller.py", source=source)
 
         if self._controller.active:
             self._controller.active = False
@@ -548,7 +627,8 @@ class SimEngine:
             self.feed.set_controller(
                 f"PAUSED ({self._controller.label})", loaded=True, active=False
             )
-            self.feed.log("CTRL", f"Paused controller '{self._controller.label}'")
+            self._note_event(f"{source} paused controller {self._controller.label}")
+            self.feed.log("CTRL", f"Paused controller '{self._controller.label}' ({source})")
             return f"Paused controller '{self._controller.label}'."
 
         self._controller.active = True
@@ -556,23 +636,150 @@ class SimEngine:
         self.feed.set_controller(
             f"RUNNING ({self._controller.label})", loaded=True, active=True
         )
-        self.feed.log("CTRL", f"Resumed controller '{self._controller.label}'")
+        self._note_event(f"{source} resumed controller {self._controller.label}")
+        self.feed.log("CTRL", f"Resumed controller '{self._controller.label}' ({source})")
         return f"Resumed controller '{self._controller.label}'."
 
     @on_sim_thread
-    def reload_controller(self) -> str:
-        """Hot-reload the current controller script from disk."""
+    def reload_controller(self, *, source: str = "UI") -> str:
         if self._controller is None:
-            return self.start_controller("controller.py")
+            return self.start_controller("controller.py", source=source)
         return self.start_controller(
             path=self._controller.rel_path,
             function_name=self._controller.function_name,
             rate_hz=self._controller.rate_hz,
+            source=source,
         )
 
     @property
     def active_controller_path(self) -> Path | None:
         return self._controller.path if self._controller is not None else None
+
+    # --- Debugging & X-Ray Inspection ---
+    @on_sim_thread
+    def inspect_model(self) -> str:
+        return inspect_model_physics(self.model, self.data)
+
+    @on_sim_thread
+    def inspect_controller(self) -> dict[str, Any]:
+        if self._controller is None:
+            return {
+                "loaded": False,
+                "active": False,
+                "last_error": self._last_controller_error,
+                "recent_events": list(self._recent_events),
+            }
+        return {
+            "loaded": True,
+            "active": self._controller.active,
+            "file": self._controller.rel_path,
+            "function": self._controller.function_name,
+            "rate_hz": self._controller.rate_hz,
+            "steps_run": self._controller.step_count,
+            "avg_step_ms": round(self._controller.avg_step_ms, 3),
+            "max_step_ms": round(self._controller.max_step_ms, 3),
+            "state": self._controller.state_snapshot(),
+            "current_ctrl": [round(float(x), 4) for x in self.data.ctrl],
+            "last_error": self._controller.last_error or self._last_controller_error,
+            "recent_events": list(self._recent_events),
+        }
+
+    @on_sim_thread
+    def get_sim_time(self) -> float:
+        return float(self.data.time)
+
+    @on_sim_thread
+    def get_trace(
+        self,
+        *,
+        last_sec: float | None = 5.0,
+        since_time: float | None = None,
+        max_rows: int = 15,
+        save_plot: bool = False,
+    ) -> tuple[str, Path | None]:
+        samples = (
+            self._telemetry.since(since_time)
+            if since_time is not None
+            else self._telemetry.recent(last_sec or 5.0)
+        )
+        events_note = (
+            "Recent Events: " + " | ".join(list(self._recent_events)[-4:])
+            if self._recent_events
+            else ""
+        )
+        saved_plot: Path | None = None
+        if save_plot and len(samples) >= 2:
+            out_path = self.workspace.renders_dir / f"trace_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.png"
+            saved_plot = render_trace_plot(
+                self.model,
+                samples,
+                out_path,
+                title=f"Live Trace ({self.workspace.project_name})",
+            )
+            rel = self.workspace.rel(saved_plot)
+            self.feed.set_last_shot(rel)
+            self.feed.log("IMG", f"Plotted live trace -> projects/{self.workspace.project_name}/{rel}")
+            events_note = (events_note + f"\nSaved plot -> projects/{self.workspace.project_name}/{rel}").strip()
+
+        summary = summarize_trace(
+            self.model,
+            samples,
+            title=f"Live Sim Trace ({self.workspace.project_name})",
+            max_rows=max_rows,
+            note=events_note,
+        )
+        return summary, saved_plot
+
+    def run_rollout(
+        self,
+        *,
+        duration_sec: float = 5.0,
+        controller_path: str | None = "controller.py",
+        function_name: str = "step",
+        rate_hz: float = 0.0,
+        reset_noise: float = 0.08,
+        seed: int | None = None,
+        keyframe: int | None = None,
+        initial_qpos: dict[str, float] | None = None,
+        initial_qvel: dict[str, float] | None = None,
+        perturb_time: float | None = None,
+        perturb_joint: str | None = None,
+        perturb_qvel: float | None = None,
+        max_rows: int = 15,
+        save_plot: bool = False,
+        save_csv: str | None = None,
+    ) -> tuple[str, Path | None]:
+        """Fast isolated headless rollout on the caller thread (never blocks the live viewer!)."""
+        plot_path = (
+            self.workspace.renders_dir / f"rollout_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.png"
+            if save_plot
+            else None
+        )
+        csv_path = self.workspace.safe_path(save_csv) if save_csv else None
+        summary, saved_plot = run_headless_rollout(
+            self.workspace.scene_path,
+            self.workspace.project_dir,
+            duration_sec=duration_sec,
+            controller_path=controller_path,
+            function_name=function_name,
+            rate_hz=rate_hz,
+            reset_noise=reset_noise,
+            seed=seed,
+            keyframe=keyframe,
+            initial_qpos=initial_qpos,
+            initial_qvel=initial_qvel,
+            perturb_time=perturb_time,
+            perturb_joint=perturb_joint,
+            perturb_qvel=perturb_qvel,
+            max_rows=max_rows,
+            plot_path=plot_path,
+            csv_path=csv_path,
+        )
+        if saved_plot is not None:
+            rel = self.workspace.rel(saved_plot)
+            self.feed.set_last_shot(rel)
+            self.feed.log("IMG", f"Plotted rollout -> projects/{self.workspace.project_name}/{rel}")
+        return summary, saved_plot
 
     # --- State inspection & offscreen rendering ---
     @on_sim_thread
@@ -634,11 +841,14 @@ class SimEngine:
             ctrl_info = f"stopped (last_error: {self._last_controller_error.splitlines()[-1]})"
         else:
             ctrl_info = "none"
+
         return {
             "project": self.workspace.project_name,
             "sim_time_sec": round(float(self.data.time), 3),
             "paused": self.paused,
             "controller": ctrl_info,
+            "controller_state": self._controller.state_snapshot() if self._controller else {},
+            "recent_events": list(self._recent_events)[-4:],
             "bodies": bodies,
             "joints": joints,
             "actuators": actuators,
@@ -659,7 +869,6 @@ class SimEngine:
         return self.workspace.scene_path, out_path, payload
 
     def capture_image(self, **kwargs: Any) -> tuple[Path, str]:
-        """Snapshot live state on sim thread, then render offscreen in a subprocess."""
         scene_path, out_path, payload = self._snapshot_for_render()
         meta = self.renderer.capture(scene_path, out_path, payload, **kwargs)
         rel = self.workspace.rel(out_path)
@@ -696,6 +905,7 @@ class SimEngine:
                 self._controller.last_error = err
                 self._last_controller_error = err
                 self._detach_controller("ERROR - see log")
+                self._note_event(f"Controller {label} crashed")
                 self.feed.log("ERROR", f"Controller '{label}' crashed and was stopped:\n{err}")
         else:
             for aname, val in self._ctrl_targets.items():
@@ -729,13 +939,16 @@ class SimEngine:
         )
         hud = AgentHudPlugin(
             self.feed,
-            on_toggle_controller=lambda: self.post(self.toggle_controller),
-            on_reload_controller=lambda: self.post(self.reload_controller),
+            on_toggle_controller=lambda: self.post(lambda: self.toggle_controller(source="UI")),
+            on_reload_controller=lambda: self.post(lambda: self.reload_controller(source="UI")),
+            on_reset_sim=lambda: self.post(lambda: self.control("reset", source="UI")),
+            on_poke_sim=lambda: self.post(lambda: self.poke(source="UI")),
         )
         print(f"\nMuJoCo WebViewer live at http://localhost:{http_port}\n", flush=True)
 
         with launch_web.launch(config, plugins=[studio_app.App(), hud]) as handle:
             self.viewer_ready.set()
+            frame_idx = 0
             while handle.is_running() and not self._stop_event.is_set():
                 t0 = time.perf_counter()
                 self._drain_commands()
@@ -747,10 +960,17 @@ class SimEngine:
                     for _ in range(substeps):
                         self._apply_controls()
                         mujoco.mj_step(self.model, self.data)
+                    ctrl_snap = self._controller.state_snapshot() if self._controller else {}
+                    self._telemetry.record(self.model, self.data, ctrl_state=ctrl_snap)
+                    if frame_idx % 6 == 0 and ctrl_snap:
+                        self.feed.set_controller_vars(
+                            ", ".join(f"{k}={v}" for k, v in list(ctrl_snap.items())[:4])
+                        )
                     target_dt = substeps * dt
                 else:
                     target_dt = 1.0 / 60.0
 
+                frame_idx += 1
                 remaining = target_dt - (time.perf_counter() - t0)
                 if remaining > 0:
                     time.sleep(remaining)

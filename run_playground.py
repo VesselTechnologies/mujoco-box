@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import threading
+import time
 from pathlib import Path
 
 from engine.agent import SimAgent
@@ -15,11 +16,15 @@ HELP_TEXT = """\
 Slash commands:
   /projects          List isolated projects
   /project <name>    Switch to or create project <name>
-  /shot              Capture a PNG frame right now into projects/<active>/renders/
+  /inspect           Print compiled model X-ray (masses, joints, actuator gears & sign probes)
+  /trace [sec]       Print live telemetry trace of the last N seconds (default 5s)
+  /plot [sec]        Save a telemetry PNG plot of the last N seconds into renders/
+  /shot              Capture a 3D PNG frame into projects/<active>/renders/
   /ctrl toggle       Toggle the live Python controller ON/OFF
   /ctrl reload       Hot-reload the live Python controller from disk
   /ctrl stop         Pause the active live Python controller
-  /reset             Reset the current simulation
+  /reset [noise]     Noisy-reset the sim (default noise=0.08; use `/reset 0` for exact)
+  /poke [mag]        Kick movable joints with a random velocity impulse (default 1.0)
   /help              Show this help
   quit               Exit the playground
 """
@@ -42,6 +47,14 @@ def _handle_slash(cmd: str, sim: SimEngine) -> bool:
     if head == "/project":
         print(sim.use_project(arg) if arg else "Usage: /project <name>", flush=True)
         return True
+    if head == "/inspect":
+        print(sim.inspect_model(), flush=True)
+        return True
+    if head in {"/trace", "/plot"}:
+        sec = float(arg) if arg else 5.0
+        summary, _ = sim.get_trace(last_sec=sec, save_plot=(head == "/plot"))
+        print(summary, flush=True)
+        return True
     if head == "/shot":
         try:
             _, summary = sim.capture_image()
@@ -53,24 +66,30 @@ def _handle_slash(cmd: str, sim: SimEngine) -> bool:
         sub = arg.lower()
         try:
             if sub == "stop":
-                print(sim.stop_controller(), flush=True)
+                print(sim.stop_controller(source="CLI"), flush=True)
             elif sub == "toggle":
-                print(sim.toggle_controller(), flush=True)
+                print(sim.toggle_controller(source="CLI"), flush=True)
             elif sub == "reload":
-                print(sim.reload_controller(), flush=True)
+                print(sim.reload_controller(source="CLI"), flush=True)
             else:
                 print("Usage: /ctrl <toggle|reload|stop>", flush=True)
         except Exception as exc:
             print(f"Controller command failed: {exc}", flush=True)
         return True
     if head == "/reset":
-        print(sim.control("reset"), flush=True)
+        noise = float(arg) if arg else 0.08
+        print(sim.control("reset", reset_noise=noise, source="CLI"), flush=True)
+        return True
+    if head == "/poke":
+        mag = float(arg) if arg else 1.0
+        print(sim.poke(magnitude=mag, source="CLI"), flush=True)
         return True
     return False
 
 
 def _repl(agent: SimAgent, sim: SimEngine) -> None:
     sim.viewer_ready.wait(timeout=10.0)
+    time.sleep(0.4)  # Let MuJoCo WebViewer finish printing its startup banner first
     print(f"\nActive project: projects/{sim.workspace.project_name}/", flush=True)
     print("Type a goal for the agent, /help for commands, or 'quit' to exit.", flush=True)
     while True:

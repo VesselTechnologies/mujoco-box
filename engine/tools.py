@@ -14,6 +14,11 @@ def format_sim_state(state: dict[str, Any]) -> str:
         f"project={state['project']} t={state['sim_time_sec']}s paused={state['paused']} "
         f"eq={state['equality_count']} controller={state['controller']}"
     ]
+    if state.get("controller_state"):
+        lines.append(f"Controller State: {state['controller_state']}")
+    if state.get("recent_events"):
+        lines.append("Recent Events: " + " | ".join(state["recent_events"]))
+
     if state["bodies"]:
         lines.append("Bodies:")
         for b in state["bodies"]:
@@ -38,7 +43,7 @@ def format_sim_state(state: dict[str, Any]) -> str:
 
 
 def build_tools(sim: SimEngine) -> ToolRegistry:
-    """Register all workspace, project, controller, vision, and live MuJoCo tools."""
+    """Register all workspace, project, debugging, controller, vision, and live MuJoCo tools."""
     ws = sim.workspace
     reg = ToolRegistry()
 
@@ -133,6 +138,65 @@ def build_tools(sim: SimEngine) -> ToolRegistry:
         extra_env = {"MUJOCO_GL": sim.renderer.working_backend} if sim.renderer.working_backend else None
         return ws.run_shell(command, timeout_sec=timeout_sec, extra_env=extra_env)
 
+    # --- Physics & Controller Debugging X-Ray Tools ---
+    @reg.register()
+    def inspect_model() -> str:
+        """Inspect compiled masses, COMs, inertias, joint indices/axes/limits, actuator gears, max forces, and +1 ctrl sign/gain probes."""
+        return sim.inspect_model()
+
+    @reg.register()
+    def inspect_controller() -> str:
+        """Inspect active/paused controller status, step count, execution time (ms), internal `state` dict, current `ctrl`, and last error."""
+        return json.dumps(sim.inspect_controller(), indent=2)
+
+    @reg.register()
+    def get_trace(
+        last_sec: Annotated[float, "Seconds of recent live telemetry to summarize (up to ~10s)."] = 5.0,
+        max_rows: Annotated[int, "Number of timeline rows in the summary table."] = 15,
+        save_plot: Annotated[bool, "If True, render a PNG telemetry plot (qpos/qvel/ctrl) to renders/ and attach it."] = False,
+    ) -> ToolResult:
+        """Summarize what JUST happened in the live sim: joint min/max/limit-hits, actuator saturation %, contacts, controller state transitions, and timeline."""
+        summary, plot_path = sim.get_trace(last_sec=last_sec, max_rows=max_rows, save_plot=save_plot)
+        return ToolResult(text=summary, images=[plot_path] if plot_path else [])
+
+    @reg.register()
+    def run_rollout(
+        duration_sec: Annotated[float, "Simulated seconds to run headlessly (0.1 to 30.0)."] = 5.0,
+        controller_path: Annotated[str | None, "Controller script path in active project (null for open-loop)."] = "controller.py",
+        function_name: Annotated[str, "Controller step callback name."] = "step",
+        rate_hz: Annotated[float, "Controller rate in Hz (0 = every physics step)."] = 0.0,
+        reset_noise: Annotated[float, "Symmetry-breaking initial joint noise (0.0 for exact zero reset; default 0.08)."] = 0.08,
+        seed: Annotated[int | None, "Optional RNG seed for reproducible noisy resets."] = None,
+        keyframe: Annotated[int | None, "Optional MJCF keyframe index to reset from."] = None,
+        initial_qpos: Annotated[dict[str, float] | None, "Optional {joint_name: value} starting positions (e.g. {'pole_hinge': 3.14})."] = None,
+        initial_qvel: Annotated[dict[str, float] | None, "Optional {joint_name: value} starting velocities."] = None,
+        perturb_time: Annotated[float | None, "Optional sim time (s) to inject a velocity impulse."] = None,
+        perturb_joint: Annotated[str | None, "Joint name to perturb at perturb_time."] = None,
+        perturb_qvel: Annotated[float | None, "Velocity impulse added to perturb_joint.qvel."] = None,
+        max_rows: Annotated[int, "Number of timeline rows to print."] = 15,
+        save_plot: Annotated[bool, "If True, save a PNG telemetry chart to renders/ and attach it."] = False,
+        save_csv: Annotated[str | None, "Optional relative CSV filename (e.g. 'rollout.csv')."] = None,
+    ) -> ToolResult:
+        """Run a fast isolated headless simulation (~100x real-time) with noisy resets to test & tune controllers without disturbing the live viewer."""
+        summary, plot_path = sim.run_rollout(
+            duration_sec=duration_sec,
+            controller_path=controller_path,
+            function_name=function_name,
+            rate_hz=rate_hz,
+            reset_noise=reset_noise,
+            seed=seed,
+            keyframe=keyframe,
+            initial_qpos=initial_qpos,
+            initial_qvel=initial_qvel,
+            perturb_time=perturb_time,
+            perturb_joint=perturb_joint,
+            perturb_qvel=perturb_qvel,
+            max_rows=max_rows,
+            save_plot=save_plot,
+            save_csv=save_csv,
+        )
+        return ToolResult(text=summary, images=[plot_path] if plot_path else [])
+
     # --- Live Controllers ---
     @reg.register()
     def start_controller(
@@ -145,7 +209,7 @@ def build_tools(sim: SimEngine) -> ToolRegistry:
 
     @reg.register()
     def stop_controller() -> str:
-        """Stop the currently active live Python controller."""
+        """Pause the currently active live Python controller and zero actuators."""
         return sim.stop_controller()
 
     # --- Vision ---
@@ -174,7 +238,7 @@ def build_tools(sim: SimEngine) -> ToolRegistry:
     # --- Live MuJoCo Simulation ---
     @reg.register()
     def get_sim_state() -> str:
-        """Read project, sim time, controller status, body poses/velocities, joints, actuators, and contacts."""
+        """Read project, sim time, controller status/state, recent UI events, body poses/velocities, joints, actuators, and contacts."""
         return format_sim_state(sim.get_state())
 
     @reg.register(batchable=True)
@@ -233,18 +297,33 @@ def build_tools(sim: SimEngine) -> ToolRegistry:
         return sim.set_body_pose(body_name=body_name, pos=pos, vel=vel, ang_vel=ang_vel)
 
     @reg.register()
-    def control_sim(action: Annotated[Literal["play", "pause", "reset"], "Playback command."]) -> str:
-        """Play, pause, or reset the live physics simulation."""
-        return sim.control(action)
+    def control_sim(
+        action: Annotated[Literal["play", "pause", "reset"], "Playback command."],
+        reset_noise: Annotated[float, "Symmetry-breaking noise applied on 'reset' (default 0.08; 0.0 for exact reset)."] = 0.08,
+        seed: Annotated[int | None, "Optional RNG seed for reproducible noisy resets."] = None,
+        keyframe: Annotated[int | None, "Optional MJCF keyframe index for 'reset'."] = None,
+    ) -> str:
+        """Play, pause, or noisy-reset the live physics simulation."""
+        return sim.control(action, reset_noise=reset_noise, seed=seed, keyframe=keyframe)
+
+    @reg.register()
+    def poke_sim(
+        magnitude: Annotated[float, "Velocity disturbance magnitude (0.05 to 10.0, default 1.0)."] = 1.0,
+    ) -> str:
+        """Inject a random velocity kick into movable joints to test controller disturbance recovery live."""
+        return sim.poke(magnitude=magnitude, source="agent")
 
     @reg.register()
     def wait_and_observe(
         seconds: Annotated[float, "Real-time seconds to observe (0.1 to 10.0)."] = 1.5,
     ) -> str:
-        """Let live physics run for N seconds and return the updated simulation state."""
+        """Let live physics run for N seconds and return both the trajectory summary during the wait AND the final state."""
         clamped = max(0.1, min(float(seconds), 10.0))
+        t_start = sim.get_sim_time()
         sim.feed.set_status(f"OBSERVING LIVE PHYSICS ({clamped:.1f}s)...")
         time.sleep(clamped)
-        return format_sim_state(sim.get_state())
+        trace_summary, _ = sim.get_trace(since_time=t_start, max_rows=10, save_plot=False)
+        final_state = format_sim_state(sim.get_state())
+        return f"{trace_summary}\n\n--- Final Snapshot ---\n{final_state}"
 
     return reg

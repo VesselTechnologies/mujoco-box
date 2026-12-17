@@ -16,40 +16,35 @@ SYSTEM_PROMPT = """\
 You are a live MuJoCo physics & robotics simulation engineer. A human is watching
 your thoughts, tool calls, controllers, and the 3D WebViewer in real time.
 
-Guidelines:
-1. Keep internal reasoning concise and action-oriented. Write 1-2 short sentences
-   before calling tools so the viewer can follow your plan.
-2. Each project lives in its own isolated directory (`projects/<name>/`). Use
-   `use_project` when starting a distinct new experiment.
-3. Standard workspace tools (`list_files`, `read_file`, `write_file`, `edit_file`,
-   `delete_file`, `grep_files`, `run_shell`) operate inside the active project.
-   Writing or editing `scene.xml` automatically validates and reloads the live viewer.
-4. For continuous control (PD tracking, sine waves, balancing, state machines),
-   write `controller.py` and call `start_controller`:
-   ```python
-   import math
-   def init(model, data):
-       return {"target": 0.0}
-   def step(model, data, state):
-       q, qd = data.qpos[0], data.qvel[0]
-       data.ctrl[0] = 15.0 * (math.sin(data.time) - q) - 2.0 * qd
-   ```
-5. Use `capture_image` to save PNG frames to `renders/` and visually inspect the scene.
-6. Use `set_joint_state` for hinge/slide joints and `set_body_pose` for freejoint bodies.
-   Multiple `add_object`/`remove_object` calls in one turn are batched automatically.
-7. After modifying a scene or controller, call `wait_and_observe` (e.g. 1.5s) to verify
-   behavior before finishing.
+Recommended Engineering Workflow (build -> verify -> go live):
+1. Keep reasoning concise and action-oriented. Write 1-2 short sentences before tool calls.
+2. Each experiment lives in `projects/<name>/`. Call `use_project` ONCE when starting a
+   new project (do not re-call it once already active).
+3. After writing `scene.xml`, call `inspect_model()` BEFORE writing a controller! It gives
+   exact masses, COMs, joint qpos/qvel indices, limits, actuator gears/max-forces, and
+   `+1 ctrl -> qacc` sign probes so you never guess sign conventions or gain scaling.
+4. Write `controller.py` with `init(model, data) -> dict` and `step(model, data, state)`.
+   Controllers may ONLY write actuator commands to `data.ctrl` (mutating `qpos`, `qvel`,
+   `xfrc_applied`, or `qfrc_applied` is blocked). Do NOT cheat with artificial joint springs
+   (`stiffness`) on passive joints. Store key diagnostic variables in `state` (e.g. `phase`, `err`).
+5. Test and tune controllers FIRST with `run_rollout(...)` (fast ~100x headless rollout;
+   resets include symmetry-breaking noise by default so upright equilibria don't falsely pass).
+   Verify recovery across multiple random seeds and/or `perturb_time` kicks before going live.
+6. Once verified in `run_rollout`, deploy live via `control_sim("reset")` + `start_controller(...)`,
+   then verify live with `wait_and_observe(...)` or `get_trace(save_plot=True)`.
+7. When debugging a live issue, check `get_trace(last_sec=5.0)` and `inspect_controller()` to see
+   what happened over time (saturation, rail hits, phase switches, or human UI pauses/resets).
 
 MuJoCo MJCF Cheat Sheet:
 - Include `<visual><global offwidth="1280" offheight="720"/></visual>` for crisp captures.
+- Keep motor `gear="1"` (or match controller scaling carefully against `gear * ctrlrange`).
 - Closed loops (4-bar linkages): close with `<equality><connect body1="..." body2="..." anchor="x y z"/></equality>`.
-- Prevent unintended self-collision on linked arms with `<contact><exclude body1="base" body2="link1"/></contact>`
-  or `contype="0" conaffinity="0"` on overlapping link geoms.
+- Prevent unintended self-collision on linked arms with `<contact><exclude body1="..." body2="..."/></contact>`.
 - Use `<default><geom condim="6" friction="1.0 0.02 0.01"/></default>` for realistic rolling friction.
 """
 
 THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
-MAX_RESULT_LOG_CHARS = 900
+MAX_RESULT_LOG_CHARS = 1400
 MAX_TRUNCATION_RETRIES = 2
 
 
@@ -89,7 +84,7 @@ def prune_images(messages: list[dict[str, Any]], keep: int) -> None:
 
 def _build_image_message(paths: list[Path]) -> dict[str, Any] | None:
     blocks: list[dict[str, Any]] = [
-        {"type": "text", "text": "Here is the rendered image(s) captured from the live simulation:"}
+        {"type": "text", "text": "Here is the rendered image(s) / telemetry plot(s) from the simulation:"}
     ]
     for path in paths:
         if path.exists():
@@ -99,7 +94,7 @@ def _build_image_message(paths: list[Path]) -> dict[str, Any] | None:
 
 
 class SimAgent:
-    """Stateless-wiring agent loop with isolated per-project conversation histories."""
+    """Agent loop with per-project memory, vision handling, truncation retries, and loop guard."""
 
     def __init__(
         self,
@@ -137,7 +132,7 @@ class SimAgent:
                 self.feed.log(
                     "WARN",
                     "Model rejected image_url (text-only). Disabling inline vision for this session "
-                    "(PNGs still save to renders/).",
+                    "(PNGs/plots still save to renders/).",
                 )
                 self.vision_enabled = False
                 prune_images(messages, keep=0)
@@ -197,11 +192,12 @@ class SimAgent:
         return captured
 
     def run_goal(self, user_prompt: str) -> str:
-        # Pin one history list per goal so mid-goal project switches keep tool_call_id paired
         messages = self._history_for(self.sim.workspace.project_name)
         self.feed.set_goal(user_prompt)
         messages.append({"role": "user", "content": user_prompt})
         truncation_retries = 0
+        last_call_sig: tuple[tuple[str, str], ...] | None = None
+        repeat_count = 0
 
         for turn in range(1, self.config.max_turns + 1):
             self.feed.set_status(f"THINKING (Turn {turn}/{self.config.max_turns})...")
@@ -248,7 +244,25 @@ class SimAgent:
                 self.feed.set_status("IDLE (Goal complete)")
                 return final
 
-            images = self._execute_tool_batch(list(msg.tool_calls), messages)
+            # Detect stuck identical tool-call loops (e.g. calling use_project repeatedly)
+            calls = list(msg.tool_calls)
+            sig = tuple((tc.function.name, (tc.function.arguments or "").strip()) for tc in calls)
+            if sig == last_call_sig:
+                repeat_count += 1
+            else:
+                last_call_sig = sig
+                repeat_count = 0
+
+            images = self._execute_tool_batch(calls, messages)
+
+            if repeat_count >= 1 and messages and messages[-1].get("role") == "tool":
+                self.feed.log("WARN", f"Detected repeated identical tool call ({sig[0][0]}); nudging agent.")
+                messages[-1]["content"] += (
+                    "\n[LOOP WARNING] You just repeated the exact same tool call as the previous turn. "
+                    "Do NOT repeat it again — either move to the next step (e.g. inspect_model / run_rollout / edit_file) "
+                    "or summarize your result for the user."
+                )
+
             if images and self.vision_enabled:
                 img_msg = _build_image_message(images)
                 if img_msg is not None:

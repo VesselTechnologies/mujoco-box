@@ -47,6 +47,10 @@ def _python_type_to_schema(annotation: Any) -> dict[str, Any]:
         item_args = get_args(annotation)
         item_schema = _python_type_to_schema(item_args[0]) if item_args else {"type": "string"}
         schema = {"type": "array", "items": item_schema}
+    elif origin is dict:
+        val_args = get_args(annotation)
+        val_schema = _python_type_to_schema(val_args[1]) if len(val_args) >= 2 else {"type": "number"}
+        schema = {"type": "object", "additionalProperties": val_schema}
     elif annotation is str:
         schema = {"type": "string"}
     elif annotation is bool:
